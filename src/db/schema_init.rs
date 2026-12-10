@@ -1,9 +1,28 @@
 use rusqlite::Connection;
+use tracing::info;
 use crate::db::migration;
 
 pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
 
+    if migration::schema_version(&conn)? < migration::MULTI_USER_VERSION {
+        if path != ":memory:" && migration::table_exists(&conn, "feeds") {
+            let backup = format!(
+                "{path}.pre-multi-user-{}.bak",
+                chrono::Utc::now().format("%Y%m%d%H%M%S")
+            );
+            conn.execute("VACUUM INTO ?1", [&backup])?;
+            info!("Backed up database to {} before multi-user migration", backup);
+        }
+        create_legacy_schema(&conn)?;
+        migration::migrate_to_multi_user(&conn)?;
+    }
+
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+pub(super) fn create_legacy_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS feeds (
             id INTEGER PRIMARY KEY,
@@ -45,6 +64,15 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
             "ALTER TABLE schedules ADD COLUMN schedule_type TEXT NOT NULL DEFAULT 'rss'",
             [],
         )?;
+    }
+    // Older databases may predate these optional schedule columns.
+    for (column, definition) in [
+        ("timezone", "TEXT NOT NULL DEFAULT 'UTC'"),
+        ("category_id", "INTEGER"),
+        ("override_to_email", "TEXT"),
+        ("fetch_since_hours_override", "INTEGER"),
+    ] {
+        migration::ensure_column(conn, "schedules", column, definition)?;
     }
 
     conn.execute(
@@ -137,9 +165,23 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
         )",
         [],
     )?;
-    
-    migration::migrate_general_config_cleanup_after_hours(&conn)?;
-    migration::migrate_general_config_user_agent(&conn)?;
-    migration::migrate_general_config_rss_title(&conn)?;
-    Ok(conn)
+
+    migration::migrate_general_config_cleanup_after_hours(conn)?;
+    migration::migrate_general_config_user_agent(conn)?;
+    migration::migrate_general_config_rss_title(conn)?;
+    for (table, column, definition) in [
+        ("feeds", "name", "TEXT"),
+        ("feeds", "concurrency_limit", "INTEGER NOT NULL DEFAULT 0"),
+        ("feeds", "position", "INTEGER NOT NULL DEFAULT 0"),
+        ("categories", "position", "INTEGER NOT NULL DEFAULT 0"),
+        ("email_config", "smtp_username", "TEXT NOT NULL DEFAULT ''"),
+        ("email_config", "enable_auto_send", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("general_config", "cover_text_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("general_config", "cover_text_color", "TEXT NOT NULL DEFAULT 'white'"),
+        ("general_config", "cover_text_position", "TEXT NOT NULL DEFAULT 'bottom-right'"),
+        ("general_config", "cover_text_size", "TEXT NOT NULL DEFAULT 'small'"),
+    ] {
+        migration::ensure_column(conn, table, column, definition)?;
+    }
+    Ok(())
 }

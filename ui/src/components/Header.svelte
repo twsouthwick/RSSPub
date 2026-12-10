@@ -1,10 +1,18 @@
 <script lang="ts">
-    import { isAuthenticated } from "../lib/store";
+    import { authHeader, currentUser, isAuthenticated } from "../lib/store";
     import { onMount } from "svelte";
     import { api } from "../lib/api";
 
     let isSketchTheme = false;
     let serverVersion = "";
+
+    $: userLabel = $currentUser?.name || $currentUser?.email || "";
+
+    async function signOut() {
+        await fetch("/auth/logout", { method: "POST" });
+        authHeader.set(null);
+        window.location.reload();
+    }
 
     onMount(async () => {
         const savedTheme = localStorage.getItem("rsspub-theme");
@@ -55,6 +63,12 @@
                 {$isAuthenticated ? "Connected" : "Disconnected"}
             {/if}
         </span>
+        {#if $currentUser?.mode === "oidc"}
+            <span class="user-name" title={$currentUser.email ?? ""}>{userLabel}</span>
+            <button class="theme-toggle" on:click={signOut} title="Sign out">
+                <span>Sign out</span>
+            </button>
+        {/if}
         <button class="theme-toggle" on:click={toggleTheme} title="Toggle theme">
             {#if isSketchTheme}
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

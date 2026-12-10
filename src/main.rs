@@ -1,3 +1,4 @@
+mod auth;
 mod db;
 mod email;
 mod epub_gen;
@@ -43,9 +44,20 @@ async fn main() {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "rsspub=info".into()))
         .init();
 
+    let auth = auth::AuthConfig::from_env().expect("Invalid authentication configuration");
     let conn = schema_init::init_db("./db/rpub.db").expect("Failed to initialize database");
-    if let Ok(config) = db::get_general_config(&conn) {
+    {
+        let mut config = db::get_general_config(&conn, db::LOCAL_USER_ID).unwrap_or_default();
+        config.user_agent = db::get_user_agent(&conn).unwrap_or_default();
         util::client::init_client_from_config(&config);
+    }
+    match util::move_legacy_epubs(
+        std::path::Path::new(util::EPUB_OUTPUT_DIR),
+        &util::user_epub_dir(db::LOCAL_USER_ID),
+    ) {
+        Ok(0) => {}
+        Ok(moved) => info!("Moved {} existing EPUBs into the local user's directory", moved),
+        Err(e) => tracing::error!("Failed to move existing EPUBs: {}", e),
     }
     let db_mutex = Arc::new(Mutex::new(conn));
     let sched = scheduler::init_scheduler(db_mutex.clone())
@@ -56,6 +68,7 @@ async fn main() {
         db: db_mutex.clone(),
         scheduler: Arc::new(TokioMutex::new(sched)),
         http_client: util::get_client().clone(),
+        auth: Arc::new(auth),
     });
 
     tokio::fs::create_dir_all(util::EPUB_OUTPUT_DIR).await.unwrap();

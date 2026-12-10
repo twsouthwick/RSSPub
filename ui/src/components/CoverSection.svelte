@@ -1,8 +1,8 @@
 <script lang="ts">
-    import { onMount } from "svelte";
-    import { api } from "../lib/api";
+    import { onDestroy, onMount } from "svelte";
+    import { api, apiFetch } from "../lib/api";
 
-    let coverSrc = "/cover.jpg";
+    let coverSrc = "";
     let isUploading = false;
     let uploadStatus = "";
     let statusColor = "";
@@ -12,7 +12,25 @@
     let savingTitle = false;
     let titleStatus = "";
 
+    // Covers are per user, so the preview must be fetched with the user's credentials.
+    async function loadCover() {
+        try {
+            const res = await apiFetch("/cover/image");
+            if (!res.ok) return;
+            const url = URL.createObjectURL(await res.blob());
+            if (coverSrc) URL.revokeObjectURL(coverSrc);
+            coverSrc = url;
+        } catch (e) {
+            console.error("Failed to load cover", e);
+        }
+    }
+
+    onDestroy(() => {
+        if (coverSrc) URL.revokeObjectURL(coverSrc);
+    });
+
     onMount(async () => {
+        loadCover();
         try {
             const config = await api("/cover/title");
             rssTitle = config.title;
@@ -48,20 +66,15 @@
         statusColor = "var(--text-secondary)";
 
         try {
-            const headers: Record<string, string> = {};
-            const auth = localStorage.getItem("rsspub_auth");
-            if (auth) headers["Authorization"] = auth;
-
-            const res = await fetch("/cover", {
+            const res = await apiFetch("/cover", {
                 method: "POST",
-                headers,
                 body: formData,
             });
 
             if (res.ok) {
                 uploadStatus = "Cover updated successfully!";
                 statusColor = "var(--accent-green)";
-                coverSrc = "/cover.jpg?t=" + new Date().getTime();
+                await loadCover();
                 fileInput.value = "";
             } else {
                 throw new Error(await res.text());
@@ -84,7 +97,7 @@
             <div class="cover-overlay">
                 <span>DAILY RSS DIGEST<br />(Cover Preview)</span>
             </div>
-            <img id="cover-preview" src={coverSrc} alt="Book Cover" />
+            {#if coverSrc}<img id="cover-preview" src={coverSrc} alt="Book Cover" />{/if}
         </div>
         <div class="upload-cover">
             <label for="cover-file" class="upload-label">Replace Cover</label>

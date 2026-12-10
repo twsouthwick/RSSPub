@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use rusqlite::Connection;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 use crate::feed::{Article, ArticleSource};
@@ -14,9 +14,10 @@ use crate::util::{content_extractors, EPUB_TIMESTAMP_FORMAT, READ_IT_LATER_SLUG}
 pub const READ_IT_LATER_COVER_TEXT_CONTEXT: &str = "Read it later";
 
 pub async fn generate_and_save(
+    user_id: i64,
     feeds: Vec<Feed>,
     db: &Arc<Mutex<Connection>>,
-    output_dir: &str,
+    output_dir: &Path,
     fetch_since_hours_override: Option<i32>,
     cover_text_context: Option<String>,
 ) -> Result<String> {
@@ -27,10 +28,10 @@ pub async fn generate_and_save(
 
     let (since, image_timeout, cover_text, title) = {
         let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        let config = crate::db::get_general_config(&conn)?;
-        let title = crate::db::get_rss_title(&conn)?;
+        let config = crate::db::get_general_config(&conn, user_id)?;
+        let title = crate::db::get_rss_title(&conn, user_id)?;
         let fetch_since_hours = fetch_since_hours_override.unwrap_or(config.fetch_since_hours);
-        let cover_text = cover_text_config_from_general_config(&config, cover_text_context);
+        let cover_text = cover_text_config_from_general_config(user_id, &config, cover_text_context);
         (
             Utc::now() - ChronoDuration::hours(fetch_since_hours as i64),
             config.image_timeout_seconds,
@@ -46,8 +47,9 @@ pub async fn generate_and_save(
     }
 
     let filename = rss_epub_filename(&title, started_at);
-    let filepath = format!("{output_dir}/{filename}");
-    generate_epub_from_articles(&filepath, &articles, image_timeout, cover_text, Some(&title)).await?;
+    std::fs::create_dir_all(output_dir)?;
+    let filepath = output_dir.join(&filename);
+    generate_epub_from_articles(filepath.to_str().unwrap_or_default(), &articles, image_timeout, cover_text, Some(&title)).await?;
     Ok(filename)
 }
 
@@ -114,6 +116,7 @@ fn rss_epub_filename(title: &str, timestamp: DateTime<Utc>) -> String {
 }
 
 pub fn cover_text_config_from_general_config(
+    user_id: i64,
     config: &GeneralConfig,
     context: Option<String>,
 ) -> CoverTextConfig {
@@ -123,12 +126,13 @@ pub fn cover_text_config_from_general_config(
         position: config.cover_text_position,
         size: config.cover_text_size,
         context,
+        image_path: Some(crate::util::user_cover_path(user_id)),
     }
 }
 
 pub async fn generate_read_it_later_epub(
     articles: Vec<ReadItLaterArticle>,
-    output_dir: &str,
+    output_dir: &Path,
     image_timeout: i32,
     cover_text: CoverTextConfig,
 ) -> Result<String> {
@@ -136,7 +140,9 @@ pub async fn generate_read_it_later_epub(
         "{READ_IT_LATER_SLUG}_{}.epub",
         Utc::now().format(EPUB_TIMESTAMP_FORMAT)
     );
-    let filepath = format!("{}/{}", output_dir, filename);
+    std::fs::create_dir_all(output_dir)?;
+    let filepath = output_dir.join(&filename);
+    let filepath = filepath.to_str().unwrap_or_default();
 
     info!("Fetching content for {} Read It Later articles...", articles.len());
 
@@ -149,7 +155,7 @@ pub async fn generate_read_it_later_epub(
     if fetched_articles.is_empty() {
         return Err(anyhow::anyhow!("No content could be fetched."));
     }
-    generate_epub_from_articles(&filepath, &fetched_articles, image_timeout, cover_text, None).await?;
+    generate_epub_from_articles(filepath, &fetched_articles, image_timeout, cover_text, None).await?;
     Ok(filename)
 }
 

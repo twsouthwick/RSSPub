@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
-use crate::db::category_db;
-use crate::db::feed_db;
+use crate::db::{category_db, feed_db, user_db};
 
 const RSS: &'static str = "rss";
 const READ_IT_LATER: &'static str = "read_it_later";
@@ -32,17 +31,17 @@ pub async fn init_scheduler(db_conn: Arc<Mutex<Connection>>) -> Result<JobSchedu
         let conn = db_conn
             .lock()
             .map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        db::get_schedules(&conn)?
+        db::get_all_schedules(&conn)?
     };
 
-    for schedule in schedules {
+    for (user_id, schedule) in schedules {
         if schedule.active {
             let db_clone = db_conn.clone();
             let job_type = schedule.schedule_type.clone();
             let category_ids = schedule.category_ids.clone();
             let override_to_email = schedule.override_to_email.clone();
             let fetch_since_hours_override = schedule.fetch_since_hours_override;
-            info!("Adding schedule: {}", schedule.cron_expression);
+            info!("Adding schedule for user {}: {}", user_id, schedule.cron_expression);
 
             match Job::new_async(schedule.cron_expression.as_str(), move |_uuid, _l| {
                 let db = db_clone.clone();
@@ -50,10 +49,11 @@ pub async fn init_scheduler(db_conn: Arc<Mutex<Connection>>) -> Result<JobSchedu
                 let category_ids = category_ids.clone();
                 let override_to_email = override_to_email.clone();
                 Box::pin(async move {
-                    info!("Running scheduled generation for type: {}", job_type);
+                    info!("Running scheduled generation for user {} type: {}", user_id, job_type);
                     if job_type == RSS {
                         if let Err(e) = run_scheduled_generation(
                             db,
+                            user_id,
                             category_ids,
                             override_to_email,
                             fetch_since_hours_override,
@@ -62,7 +62,7 @@ pub async fn init_scheduler(db_conn: Arc<Mutex<Connection>>) -> Result<JobSchedu
                             error!("Scheduled generation (RSS) failed: {}", e);
                         }
                     } else if job_type == READ_IT_LATER {
-                        if let Err(e) = run_read_it_later_generation(db, override_to_email).await {
+                        if let Err(e) = run_read_it_later_generation(db, user_id, override_to_email).await {
                             error!("Scheduled generation (Read It Later) failed: {}", e);
                         }
                     } else {
@@ -87,21 +87,22 @@ pub async fn init_scheduler(db_conn: Arc<Mutex<Connection>>) -> Result<JobSchedu
 
 async fn run_scheduled_generation(
     db: Arc<Mutex<Connection>>,
+    user_id: i64,
     category_ids: Vec<i64>,
     override_to_email: Option<String>,
     fetch_since_hours_override: Option<i32>,
 ) -> Result<()> {
     let (feeds, cover_text_context) = {
         let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        let cover_text_context = schedule_category_context(&conn, &category_ids)?;
+        let cover_text_context = schedule_category_context(&conn, user_id, &category_ids)?;
         if category_ids.is_empty() {
-            (feed_db::get_feeds(&conn)?, cover_text_context)
+            (feed_db::get_feeds(&conn, user_id)?, cover_text_context)
         } else {
             let mut deduped_feeds = Vec::new();
             let mut seen_feed_ids = HashSet::new();
 
             for category_id in &category_ids {
-                for feed in feed_db::get_feeds_by_category(&conn, *category_id)? {
+                for feed in feed_db::get_feeds_by_category(&conn, user_id, *category_id)? {
                     let feed_id = feed.id.unwrap_or_default();
                     if seen_feed_ids.insert(feed_id) {
                         deduped_feeds.push(feed);
@@ -120,27 +121,30 @@ async fn run_scheduled_generation(
     }
 
     let filename = processor::generate_and_save(
+        user_id,
         feeds,
         &db,
-        crate::util::EPUB_OUTPUT_DIR,
+        &crate::util::user_epub_dir(user_id),
         fetch_since_hours_override,
         Some(cover_text_context),
     ).await?;
     info!("Scheduled generation completed: {}", filename);
-    email::check_and_send_email(db, &filename, override_to_email.as_deref()).await?;
+    email::check_and_send_email(db, user_id, &filename, override_to_email.as_deref()).await?;
 
     Ok(())
 }
 
-async fn run_read_it_later_generation(
+pub async fn run_read_it_later_generation(
     db: Arc<Mutex<Connection>>,
+    user_id: i64,
     override_to_email: Option<String>,
 ) -> Result<()> {
     let (articles, image_timeout, cover_text) = {
         let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        let articles = db::get_read_it_later_articles(&conn, true)?;
-        let config = db::get_general_config(&conn)?;
+        let articles = db::get_read_it_later_articles(&conn, user_id, true)?;
+        let config = db::get_general_config(&conn, user_id)?;
         let cover_text = processor::cover_text_config_from_general_config(
+            user_id,
             &config,
             Some(processor::READ_IT_LATER_COVER_TEXT_CONTEXT.to_string()),
         );
@@ -156,7 +160,7 @@ async fn run_read_it_later_generation(
 
     let filename = processor::generate_read_it_later_epub(
         articles,
-        crate::util::EPUB_OUTPUT_DIR,
+        &crate::util::user_epub_dir(user_id),
         image_timeout,
         cover_text,
     )
@@ -166,7 +170,7 @@ async fn run_read_it_later_generation(
     if !article_ids.is_empty() {
         match db.lock() {
             Ok(conn) => {
-                if let Err(e) = db::mark_articles_as_read(&conn, &article_ids) {
+                if let Err(e) = db::mark_articles_as_read(&conn, user_id, &article_ids) {
                     error!("Failed to mark articles as read: {}", e);
                 } else {
                     info!("Marked {} articles as read", article_ids.len());
@@ -176,16 +180,16 @@ async fn run_read_it_later_generation(
         }
     }
 
-    email::check_and_send_email(db, &filename, override_to_email.as_deref()).await?;
+    email::check_and_send_email(db, user_id, &filename, override_to_email.as_deref()).await?;
     Ok(())
 }
 
-fn schedule_category_context(conn: &Connection, category_ids: &[i64]) -> Result<String> {
+fn schedule_category_context(conn: &Connection, user_id: i64, category_ids: &[i64]) -> Result<String> {
     if category_ids.is_empty() {
         return Ok("All categories".to_string());
     }
 
-    let names = category_db::get_category_names_by_ids(conn, category_ids)?;
+    let names = category_db::get_category_names_by_ids(conn, user_id, category_ids)?;
     if names.is_empty() {
         Ok("All categories".to_string())
     } else {
@@ -193,18 +197,29 @@ fn schedule_category_context(conn: &Connection, category_ids: &[i64]) -> Result<
     }
 }
 
+/// Removes expired EPUBs for every user, using each user's retention setting, and
+/// expired sign-in state.
 pub async fn cleanup_old_files(db: Arc<Mutex<Connection>>) -> Result<()> {
-    cleanup_old_files_in_dir(db, crate::util::EPUB_OUTPUT_DIR).await
+    let user_ids = {
+        let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
+        user_db::delete_expired_auth_state(&conn, chrono::Duration::hours(1))?;
+        user_db::list_user_ids(&conn)?
+    };
+    for user_id in user_ids {
+        let dir = crate::util::user_epub_dir(user_id);
+        cleanup_old_files_in_dir(db.clone(), user_id, &dir).await?;
+    }
+    Ok(())
 }
 
-async fn cleanup_old_files_in_dir(db: Arc<Mutex<Connection>>, output_dir: &str) -> Result<()> {
+async fn cleanup_old_files_in_dir(db: Arc<Mutex<Connection>>, user_id: i64, output_dir: &Path) -> Result<()> {
     let cleanup_after_hours = {
         let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        let config = crate::db::get_general_config(&conn)?;
+        let config = crate::db::get_general_config(&conn, user_id)?;
         config.cleanup_after_hours.max(0) as u64
     };
 
-    if !Path::new(output_dir).exists() {
+    if !output_dir.exists() {
         return Ok(());
     }
 
@@ -231,7 +246,7 @@ async fn cleanup_old_files_in_dir(db: Arc<Mutex<Connection>>, output_dir: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::schema_init;
+    use crate::db::{schema_init, LOCAL_USER_ID as USER};
     use crate::models::GeneralConfig;
     use std::time::SystemTime;
     use tempfile::TempDir;
@@ -239,16 +254,16 @@ mod tests {
     #[test]
     fn test_schedule_category_context() {
         let conn = schema_init::init_db(":memory:").unwrap();
-        let cat1 = category_db::add_category(&conn, "Tech").unwrap();
-        let cat2 = category_db::add_category(&conn, "Science").unwrap();
+        let cat1 = category_db::add_category(&conn, USER, "Tech").unwrap();
+        let cat2 = category_db::add_category(&conn, USER, "Science").unwrap();
 
-        assert_eq!(schedule_category_context(&conn, &[]).unwrap(), "All categories");
+        assert_eq!(schedule_category_context(&conn, USER, &[]).unwrap(), "All categories");
         assert_eq!(
-            schedule_category_context(&conn, &[cat1, cat2]).unwrap(),
+            schedule_category_context(&conn, USER, &[cat1, cat2]).unwrap(),
             "Tech, Science"
         );
         assert_eq!(
-            schedule_category_context(&conn, &[9999]).unwrap(),
+            schedule_category_context(&conn, USER, &[9999]).unwrap(),
             "All categories"
         );
     }
@@ -258,6 +273,7 @@ mod tests {
         let conn = schema_init::init_db(":memory:").unwrap();
         db::update_general_config(
             &conn,
+            USER,
             &GeneralConfig {
                 cleanup_after_hours: 1,
                 ..Default::default()
@@ -267,7 +283,7 @@ mod tests {
         let db_arc = Arc::new(Mutex::new(conn));
 
         // Missing directory returns Ok(())
-        assert!(cleanup_old_files_in_dir(db_arc.clone(), "/nonexistent_dir_rpub_test")
+        assert!(cleanup_old_files_in_dir(db_arc.clone(), USER, Path::new("/nonexistent_dir_rpub_test"))
             .await
             .is_ok());
 
@@ -283,7 +299,7 @@ mod tests {
         let f_txt = std::fs::File::create(&old_txt).unwrap();
         f_txt.set_modified(old_time).unwrap();
 
-        cleanup_old_files_in_dir(db_arc, dir.path().to_str().unwrap())
+        cleanup_old_files_in_dir(db_arc, USER, dir.path())
             .await
             .unwrap();
 
@@ -297,19 +313,19 @@ mod tests {
         let conn = schema_init::init_db(":memory:").unwrap();
         let db_arc = Arc::new(Mutex::new(conn));
 
-        assert!(run_scheduled_generation(db_arc.clone(), vec![], None, None)
+        assert!(run_scheduled_generation(db_arc.clone(), USER, vec![], None, None)
             .await
             .is_ok());
-        assert!(run_read_it_later_generation(db_arc, None).await.is_ok());
+        assert!(run_read_it_later_generation(db_arc, USER, None).await.is_ok());
     }
 
     #[tokio::test]
     async fn test_init_scheduler_handles_valid_inactive_and_invalid_crons() {
         let conn = schema_init::init_db(":memory:").unwrap();
-        db::add_schedule(&conn, "0 0 8 * * *", "rss", "UTC", &[], None, None).unwrap();
-        db::add_schedule(&conn, "not a cron", "rss", "UTC", &[], None, None).unwrap();
+        db::add_schedule(&conn, USER, "0 0 8 * * *", "rss", "UTC", &[], None, None).unwrap();
+        db::add_schedule(&conn, USER, "not a cron", "rss", "UTC", &[], None, None).unwrap();
         conn.execute(
-            "INSERT INTO schedules (cron_expression, active, schedule_type, timezone, created_at) VALUES ('0 0 9 * * *', 0, 'read_it_later', 'UTC', '2026-01-01T00:00:00Z')",
+            "INSERT INTO schedules (user_id, cron_expression, active, schedule_type, timezone, created_at) VALUES (1, '0 0 9 * * *', 0, 'read_it_later', 'UTC', '2026-01-01T00:00:00Z')",
             [],
         )
         .unwrap();
@@ -319,4 +335,3 @@ mod tests {
         sched.shutdown().await.unwrap();
     }
 }
-

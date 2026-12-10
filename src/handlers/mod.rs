@@ -1,11 +1,14 @@
+use crate::auth::CurrentUser;
 use crate::opds;
 use crate::util;
 use axum::{
-    extract::{ Multipart},
+    extract::{Multipart, Request},
     http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use tokio::io::AsyncWriteExt;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 use tracing::{info};
 
 pub mod download_handler;
@@ -18,7 +21,7 @@ pub mod config_handler;
 pub mod domain_override_handler;
 pub mod category_handler;
 
-pub async fn opds_handler(headers: HeaderMap) -> Result<impl IntoResponse, (StatusCode, String)> {
+pub async fn opds_handler(user: CurrentUser, headers: HeaderMap) -> Result<impl IntoResponse, (StatusCode, String)> {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
@@ -31,7 +34,7 @@ pub async fn opds_handler(headers: HeaderMap) -> Result<impl IntoResponse, (Stat
 
     let base_url = format!("{}://{}", scheme, host);
 
-    let xml = opds::generate_opds_feed(&base_url, util::EPUB_OUTPUT_DIR)
+    let xml = opds::generate_opds_feed(&base_url, &util::user_epub_dir(user.id))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -46,7 +49,20 @@ pub async fn opds_handler(headers: HeaderMap) -> Result<impl IntoResponse, (Stat
     Ok((response_headers, xml))
 }
 
-pub async fn upload_cover(mut multipart: Multipart) -> Result<StatusCode, (StatusCode, String)> {
+/// Returns the cover used for the current user's EPUBs.
+pub async fn get_cover(user: CurrentUser, request: Request) -> Result<Response, (StatusCode, String)> {
+    let response = ServeFile::new(util::user_cover_path(user.id))
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    let mut response = response.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+pub async fn upload_cover(user: CurrentUser, mut multipart: Multipart) -> Result<StatusCode, (StatusCode, String)> {
     while let Some(field) = multipart.next_field().await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -66,8 +82,16 @@ pub async fn upload_cover(mut multipart: Multipart) -> Result<StatusCode, (Statu
                 return Err((StatusCode::BAD_REQUEST, "Empty file".to_string()));
             }
 
-            let path = util::COVER_LOCATION;
-            let mut file = tokio::fs::File::create(path).await.map_err(|e| {
+            let path = util::user_custom_cover_path(user.id);
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to create cover directory: {}", e),
+                    )
+                })?;
+            }
+            let mut file = tokio::fs::File::create(&path).await.map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed to create file: {}", e),

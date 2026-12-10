@@ -5,11 +5,26 @@ use axum::http::StatusCode;
 use chrono_tz::Tz;
 use chrono::{Local, Timelike, Datelike};
 use tracing::{info, warn};
+use crate::auth::CurrentUser;
+use crate::db::category_db;
 use crate::{db, email, scheduler};
 use crate::models::{AddScheduleRequest, AppState, ScheduleResponse};
+use rusqlite::Connection;
+
+fn validate_categories(conn: &Connection, user: &CurrentUser, ids: &[i64]) -> Result<(), (StatusCode, String)> {
+    for id in ids {
+        if !category_db::category_belongs_to(conn, user.id, *id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Err((StatusCode::BAD_REQUEST, "Unknown category".to_string()));
+        }
+    }
+    Ok(())
+}
 
 pub async fn list_schedules(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
 ) -> Result<Json<Vec<ScheduleResponse>>, (StatusCode, String)> {
     let db = state.db.lock().map_err(|_| {
         (
@@ -18,7 +33,7 @@ pub async fn list_schedules(
         )
     })?;
     let schedules =
-        db::get_schedules(&db).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db::get_schedules(&db, user.id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut response = Vec::new();
     for s in schedules {
@@ -56,6 +71,7 @@ pub async fn list_schedules(
 
 pub async fn add_schedule(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Json(payload): Json<AddScheduleRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cron_expression = build_cron_expression(&payload)?;
@@ -77,8 +93,10 @@ pub async fn add_schedule(
                 "DB lock failed".to_string(),
             )
         })?;
+        validate_categories(&db, &user, &payload.category_ids)?;
         db::add_schedule(
             &db,
+            user.id,
             &cron_expression,
             &payload.schedule_type,
             &payload.timezone,
@@ -98,6 +116,7 @@ pub async fn add_schedule(
 
 pub async fn update_schedule(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Path(id): Path<i64>,
     Json(payload): Json<AddScheduleRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -115,8 +134,10 @@ pub async fn update_schedule(
                 "DB lock failed".to_string(),
             )
         })?;
-        db::update_schedule(
+        validate_categories(&db, &user, &payload.category_ids)?;
+        let updated = db::update_schedule(
             &db,
+            user.id,
             id,
             &cron_expression,
             &payload.schedule_type,
@@ -126,6 +147,9 @@ pub async fn update_schedule(
             fetch_since_hours_override,
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !updated {
+            return Err((StatusCode::NOT_FOUND, "Schedule not found".to_string()));
+        }
     }
 
     if let Some(value) = restart_schedule(state).await {
@@ -248,6 +272,7 @@ fn validate_override_email(
 
 pub async fn delete_schedule(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     {
@@ -257,8 +282,11 @@ pub async fn delete_schedule(
                 "DB lock failed".to_string(),
             )
         })?;
-        db::delete_schedule(&db, id)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !db::delete_schedule(&db, user.id, id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Err((StatusCode::NOT_FOUND, "Schedule not found".to_string()));
+        }
     }
 
     if let Some(value) = restart_schedule(state).await {

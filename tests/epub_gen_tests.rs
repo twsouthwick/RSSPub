@@ -1028,6 +1028,7 @@ async fn test_epub_with_cover_text_enabled() {
         position: CoverTextPosition::BottomRight,
         size: CoverTextSize::Medium,
         context: Some("Daily Digest".to_string()),
+        ..Default::default()
     };
 
     generate_epub_data(&articles, file, 10, cover_cfg)

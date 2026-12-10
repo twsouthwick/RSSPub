@@ -7,9 +7,15 @@ pub mod category_db;
 pub mod feed_db;
 mod migration;
 pub mod schema_init;
+pub mod user_db;
+
+/// The user that owns all data in single-user (non-OIDC) mode and all data that
+/// existed before multi-user support was added.
+pub const LOCAL_USER_ID: i64 = 1;
 
 pub fn add_schedule(
     conn: &Connection,
+    user_id: i64,
     cron_expression: &str,
     schedule_type: &str,
     timezone: &str,
@@ -19,8 +25,8 @@ pub fn add_schedule(
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO schedules (cron_expression, active, schedule_type, timezone, override_to_email, fetch_since_hours_override, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![cron_expression, true, schedule_type, timezone, override_to_email, fetch_since_hours_override, Utc::now().to_rfc3339()],
+        "INSERT INTO schedules (user_id, cron_expression, active, schedule_type, timezone, override_to_email, fetch_since_hours_override, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![user_id, cron_expression, true, schedule_type, timezone, override_to_email, fetch_since_hours_override, Utc::now().to_rfc3339()],
     )?;
     let schedule_id = tx.last_insert_rowid();
     save_schedule_categories(&tx, schedule_id, category_ids)?;
@@ -28,22 +34,38 @@ pub fn add_schedule(
     Ok(())
 }
 
-pub fn get_schedules(conn: &Connection) -> Result<Vec<Schedule>> {
+pub fn get_schedules(conn: &Connection, user_id: i64) -> Result<Vec<Schedule>> {
+    Ok(query_schedules(conn, Some(user_id))?
+        .into_iter()
+        .map(|(_, schedule)| schedule)
+        .collect())
+}
+
+/// Returns every user's schedules with their owner, for the scheduler.
+pub fn get_all_schedules(conn: &Connection) -> Result<Vec<(i64, Schedule)>> {
+    query_schedules(conn, None)
+}
+
+fn query_schedules(conn: &Connection, user_id: Option<i64>) -> Result<Vec<(i64, Schedule)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, cron_expression, active, schedule_type, timezone, override_to_email, fetch_since_hours_override FROM schedules",
+        "SELECT id, cron_expression, active, schedule_type, timezone, override_to_email, fetch_since_hours_override, user_id
+         FROM schedules WHERE ?1 IS NULL OR user_id = ?1 ORDER BY id",
     )?;
-    let schedule_iter = stmt.query_map([], |row| {
+    let schedule_iter = stmt.query_map(params![user_id], |row| {
         let id: i64 = row.get(0)?;
-        Ok(Schedule {
-            id: Some(id),
-            cron_expression: row.get(1)?,
-            active: row.get(2)?,
-            schedule_type: row.get(3)?,
-            timezone: row.get(4)?,
-            category_ids: get_schedule_category_ids(conn, id)?,
-            override_to_email: row.get(5)?,
-            fetch_since_hours_override: row.get(6)?,
-        })
+        Ok((
+            row.get(7)?,
+            Schedule {
+                id: Some(id),
+                cron_expression: row.get(1)?,
+                active: row.get(2)?,
+                schedule_type: row.get(3)?,
+                timezone: row.get(4)?,
+                category_ids: get_schedule_category_ids(conn, id)?,
+                override_to_email: row.get(5)?,
+                fetch_since_hours_override: row.get(6)?,
+            },
+        ))
     })?;
 
     let mut schedules = Vec::new();
@@ -53,8 +75,10 @@ pub fn get_schedules(conn: &Connection) -> Result<Vec<Schedule>> {
     Ok(schedules)
 }
 
+/// Returns false when the schedule does not exist or belongs to another user.
 pub fn update_schedule(
     conn: &Connection,
+    user_id: i64,
     id: i64,
     cron_expression: &str,
     schedule_type: &str,
@@ -62,24 +86,35 @@ pub fn update_schedule(
     category_ids: &[i64],
     override_to_email: Option<&str>,
     fetch_since_hours_override: Option<i32>,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE schedules SET cron_expression = ?1, schedule_type = ?2, timezone = ?3, override_to_email = ?4, fetch_since_hours_override = ?5, category_id = NULL WHERE id = ?6",
-        params![cron_expression, schedule_type, timezone, override_to_email, fetch_since_hours_override, id],
+    let updated = tx.execute(
+        "UPDATE schedules SET cron_expression = ?1, schedule_type = ?2, timezone = ?3, override_to_email = ?4, fetch_since_hours_override = ?5, category_id = NULL WHERE id = ?6 AND user_id = ?7",
+        params![cron_expression, schedule_type, timezone, override_to_email, fetch_since_hours_override, id, user_id],
     )?;
+    if updated == 0 {
+        return Ok(false);
+    }
     save_schedule_categories(&tx, id, category_ids)?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
-pub fn delete_schedule(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute(
-        "DELETE FROM schedule_category WHERE schedule_id = ?1",
-        params![id],
+/// Returns false when the schedule does not exist or belongs to another user.
+pub fn delete_schedule(conn: &Connection, user_id: i64, id: i64) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let deleted = tx.execute(
+        "DELETE FROM schedules WHERE id = ?1 AND user_id = ?2",
+        params![id, user_id],
     )?;
-    conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
-    Ok(())
+    if deleted > 0 {
+        tx.execute(
+            "DELETE FROM schedule_category WHERE schedule_id = ?1",
+            params![id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(deleted > 0)
 }
 
 fn get_schedule_category_ids(conn: &Connection, schedule_id: i64) -> Result<Vec<i64>> {
@@ -114,34 +149,31 @@ fn save_schedule_categories(
     Ok(())
 }
 
-pub fn get_email_config(conn: &Connection) -> Result<Option<EmailConfig>> {
-    let mut stmt = conn.prepare(
-        "SELECT smtp_host, smtp_port, smtp_password, smtp_username, email_address, to_email, enable_auto_send FROM email_config WHERE id = 1",
-    )?;
-    let mut config_iter = stmt.query_map([], |row| {
-        Ok(EmailConfig {
-            smtp_host: row.get(0)?,
-            smtp_port: row.get(1)?,
-            smtp_password: row.get(2)?,
-            smtp_username: row.get(3).unwrap_or_default(),
-            email_address: row.get(4)?,
-            to_email: row.get(5)?,
-            enable_auto_send: row.get(6).unwrap_or(false),
-        })
-    })?;
-
-    if let Some(config) = config_iter.next() {
-        Ok(Some(config?))
-    } else {
-        Ok(None)
-    }
+pub fn get_email_config(conn: &Connection, user_id: i64) -> Result<Option<EmailConfig>> {
+    conn.query_row(
+        "SELECT smtp_host, smtp_port, smtp_password, smtp_username, email_address, to_email, enable_auto_send FROM email_config WHERE user_id = ?1",
+        params![user_id],
+        |row| {
+            Ok(EmailConfig {
+                smtp_host: row.get(0)?,
+                smtp_port: row.get(1)?,
+                smtp_password: row.get(2)?,
+                smtp_username: row.get(3).unwrap_or_default(),
+                email_address: row.get(4)?,
+                to_email: row.get(5)?,
+                enable_auto_send: row.get(6).unwrap_or(false),
+            })
+        },
+    )
+    .optional()
 }
 
-pub fn save_email_config(conn: &Connection, config: &EmailConfig) -> Result<()> {
+pub fn save_email_config(conn: &Connection, user_id: i64, config: &EmailConfig) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO email_config (id, smtp_host, smtp_port, smtp_password, smtp_username, email_address, to_email, enable_auto_send)\
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT OR REPLACE INTO email_config (user_id, smtp_host, smtp_port, smtp_password, smtp_username, email_address, to_email, enable_auto_send)\
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
+            user_id,
             config.smtp_host,
             config.smtp_port,
             config.smtp_password,
@@ -154,26 +186,27 @@ pub fn save_email_config(conn: &Connection, config: &EmailConfig) -> Result<()> 
     Ok(())
 }
 
-pub fn add_read_it_later_article(conn: &Connection, url: &str) -> Result<()> {
+pub fn add_read_it_later_article(conn: &Connection, user_id: i64, url: &str) -> Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO read_it_later (url, created_at) VALUES (?1, ?2)",
-        params![url, Utc::now().to_rfc3339()],
+        "INSERT OR IGNORE INTO read_it_later (user_id, url, created_at) VALUES (?1, ?2, ?3)",
+        params![user_id, url, Utc::now().to_rfc3339()],
     )?;
     Ok(())
 }
 
 pub fn get_read_it_later_articles(
     conn: &Connection,
+    user_id: i64,
     unread_only: bool,
 ) -> Result<Vec<ReadItLaterArticle>> {
-    let mut query = "SELECT id, url, read, created_at FROM read_it_later".to_string();
+    let mut query = "SELECT id, url, read, created_at FROM read_it_later WHERE user_id = ?1".to_string();
     if unread_only {
-        query.push_str(" WHERE read = 0");
+        query.push_str(" AND read = 0");
     }
     query.push_str(" ORDER BY created_at DESC");
 
     let mut stmt = conn.prepare(&query)?;
-    let article_iter = stmt.query_map([], |row| {
+    let article_iter = stmt.query_map(params![user_id], |row| {
         Ok(ReadItLaterArticle {
             id: Some(row.get(0)?),
             url: row.get(1)?,
@@ -189,40 +222,43 @@ pub fn get_read_it_later_articles(
     Ok(articles)
 }
 
-pub fn update_read_it_later_status(conn: &Connection, id: i64, read: bool) -> Result<()> {
-    conn.execute(
-        "UPDATE read_it_later SET read = ?1 WHERE id = ?2",
-        params![read, id],
-    )?;
-    Ok(())
+/// Returns false when the article does not exist or belongs to another user.
+pub fn update_read_it_later_status(conn: &Connection, user_id: i64, id: i64, read: bool) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE read_it_later SET read = ?1 WHERE id = ?2 AND user_id = ?3",
+        params![read, id, user_id],
+    )? > 0)
 }
 
-pub fn delete_read_it_later_article(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute("DELETE FROM read_it_later WHERE id = ?1", params![id])?;
-    Ok(())
+/// Returns false when the article does not exist or belongs to another user.
+pub fn delete_read_it_later_article(conn: &Connection, user_id: i64, id: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM read_it_later WHERE id = ?1 AND user_id = ?2",
+        params![id, user_id],
+    )? > 0)
 }
 
-pub fn mark_articles_as_read(conn: &Connection, ids: &[i64]) -> Result<()> {
+pub fn mark_articles_as_read(conn: &Connection, user_id: i64, ids: &[i64]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
 
-    // Use a transaction for better performance and atomicity
-    let mut stmt = conn.prepare("UPDATE read_it_later SET read = 1 WHERE id = ?")?;
-
-    for id in ids {
-        stmt.execute(params![id])?;
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare("UPDATE read_it_later SET read = 1 WHERE id = ?1 AND user_id = ?2")?;
+        for id in ids {
+            stmt.execute(params![id, user_id])?;
+        }
     }
-
-    Ok(())
+    tx.commit()
 }
 
-pub fn get_general_config(conn: &Connection) -> Result<GeneralConfig> {
+pub fn get_general_config(conn: &Connection, user_id: i64) -> Result<GeneralConfig> {
     let mut stmt = conn.prepare_cached(
-        "SELECT fetch_since_hours, image_timeout_seconds, cover_text_enabled, cover_text_color, cover_text_position, cover_text_size, cleanup_after_hours, user_agent FROM general_config WHERE id = 1",
+        "SELECT fetch_since_hours, image_timeout_seconds, cover_text_enabled, cover_text_color, cover_text_position, cover_text_size, cleanup_after_hours FROM general_config WHERE user_id = ?1",
     )?;
-    let config = stmt
-        .query_row([], |row| {
+    let mut config = stmt
+        .query_row(params![user_id], |row| {
             let cover_text_color = row
                 .get_ref(3)
                 .ok()
@@ -247,29 +283,32 @@ pub fn get_general_config(conn: &Connection) -> Result<GeneralConfig> {
                 cover_text_position: CoverTextPosition::from_db(cover_text_position),
                 cover_text_size: CoverTextSize::from_db(cover_text_size),
                 cleanup_after_hours: row.get(6).unwrap_or(48),
-                user_agent: row.get(7).unwrap_or(None),
+                user_agent: None,
             })
         })
         .optional()?
         .unwrap_or_default();
+    config.user_agent = get_user_agent(conn)?;
 
     Ok(config)
 }
 
-pub fn update_general_config(conn: &Connection, config: &GeneralConfig) -> Result<()> {
+/// Saves the user's settings. The instance-wide user agent is stored separately with
+/// [`set_user_agent`].
+pub fn update_general_config(conn: &Connection, user_id: i64, config: &GeneralConfig) -> Result<()> {
     conn.execute(
-        "INSERT INTO general_config (id, fetch_since_hours, image_timeout_seconds, cover_text_enabled, cover_text_color, cover_text_position, cover_text_size, cleanup_after_hours, user_agent)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(id) DO UPDATE SET
+        "INSERT INTO general_config (user_id, fetch_since_hours, image_timeout_seconds, cover_text_enabled, cover_text_color, cover_text_position, cover_text_size, cleanup_after_hours)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(user_id) DO UPDATE SET
              fetch_since_hours = excluded.fetch_since_hours,
              image_timeout_seconds = excluded.image_timeout_seconds,
              cover_text_enabled = excluded.cover_text_enabled,
              cover_text_color = excluded.cover_text_color,
              cover_text_position = excluded.cover_text_position,
              cover_text_size = excluded.cover_text_size,
-             cleanup_after_hours = excluded.cleanup_after_hours,
-             user_agent = excluded.user_agent",
+             cleanup_after_hours = excluded.cleanup_after_hours",
         params![
+            user_id,
             config.fetch_since_hours,
             config.image_timeout_seconds,
             config.cover_text_enabled,
@@ -277,24 +316,42 @@ pub fn update_general_config(conn: &Connection, config: &GeneralConfig) -> Resul
             config.cover_text_position.as_str(),
             config.cover_text_size.as_str(),
             config.cleanup_after_hours,
-            config.user_agent.as_deref(),
         ],
     )?;
     Ok(())
 }
 
-pub fn get_rss_title(conn: &Connection) -> Result<String> {
+pub fn get_user_agent(conn: &Connection) -> Result<Option<String>> {
     Ok(conn
-        .query_row("SELECT rss_title FROM general_config WHERE id = 1", [], |row| row.get(0))
+        .query_row("SELECT value FROM app_settings WHERE key = 'user_agent'", [], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+pub fn set_user_agent(conn: &Connection, user_agent: Option<&str>) -> Result<()> {
+    match user_agent.map(str::trim).filter(|ua| !ua.is_empty()) {
+        Some(ua) => conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('user_agent', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [ua],
+        )?,
+        None => conn.execute("DELETE FROM app_settings WHERE key = 'user_agent'", [])?,
+    };
+    Ok(())
+}
+
+pub fn get_rss_title(conn: &Connection, user_id: i64) -> Result<String> {
+    Ok(conn
+        .query_row("SELECT rss_title FROM general_config WHERE user_id = ?1", [user_id], |row| row.get(0))
         .optional()?
         .unwrap_or_else(|| crate::util::DEFAULT_RSS_TITLE.to_string()))
 }
 
-pub fn update_rss_title(conn: &Connection, title: &str) -> Result<()> {
+pub fn update_rss_title(conn: &Connection, user_id: i64, title: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO general_config (id, rss_title) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET rss_title = excluded.rss_title",
-        [title],
+        "INSERT INTO general_config (user_id, rss_title) VALUES (?1, ?2)
+         ON CONFLICT(user_id) DO UPDATE SET rss_title = excluded.rss_title",
+        params![user_id, title],
     )?;
     Ok(())
 }
@@ -341,30 +398,29 @@ pub fn delete_domain_override(conn: &Connection, id: i64) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn setup_db(conn: &Connection) {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS general_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                fetch_since_hours INTEGER NOT NULL DEFAULT 24,
-                image_timeout_seconds INTEGER NOT NULL DEFAULT 45,
-                cover_text_enabled BOOLEAN NOT NULL DEFAULT 0,
-                cover_text_color TEXT NOT NULL DEFAULT 'white',
-                cover_text_position TEXT NOT NULL DEFAULT 'bottom-right',
-                cover_text_size TEXT NOT NULL DEFAULT 'small',
-                cleanup_after_hours INTEGER NOT NULL DEFAULT 48,
-                user_agent TEXT
-            )",
-            [],
+    const USER: i64 = LOCAL_USER_ID;
+
+    fn second_user(conn: &Connection) -> i64 {
+        user_db::upsert_oidc_user(
+            conn,
+            &user_db::OidcIdentity {
+                issuer: "https://idp.example.com".into(),
+                subject: "other".into(),
+                email: Some("other@example.com".into()),
+                email_verified: true,
+                name: None,
+                groups: Vec::new(),
+            },
+            None,
         )
-        .unwrap();
+        .unwrap()
     }
 
     #[test]
     fn test_get_general_config_default() {
-        let conn = Connection::open_in_memory().unwrap();
-        setup_db(&conn);
+        let conn = schema_init::init_db(":memory:").unwrap();
 
-        let config = get_general_config(&conn).unwrap();
+        let config = get_general_config(&conn, USER).unwrap();
         assert_eq!(config, GeneralConfig::default());
         assert_eq!(config.fetch_since_hours, 24);
         assert_eq!(config.image_timeout_seconds, 45);
@@ -379,10 +435,9 @@ mod tests {
     #[test]
     fn test_update_general_config() {
         let conn = schema_init::init_db(":memory:").unwrap();
-        assert_eq!(get_rss_title(&conn).unwrap(), "RSS Digest");
-        update_rss_title(&conn, "Daily Dispatch").unwrap();
+        assert_eq!(get_rss_title(&conn, USER).unwrap(), "RSS Digest");
+        update_rss_title(&conn, USER, "Daily Dispatch").unwrap();
 
-      
         let new_config = GeneralConfig {
             fetch_since_hours: 48,
             image_timeout_seconds: 60,
@@ -391,12 +446,13 @@ mod tests {
             cover_text_position: CoverTextPosition::TopLeft,
             cover_text_size: CoverTextSize::Large,
             cleanup_after_hours: 72,
-            user_agent: Some("MyTestAgent/1.0".to_string()),
+            user_agent: None,
         };
 
-        update_general_config(&conn, &new_config).unwrap();
+        update_general_config(&conn, USER, &new_config).unwrap();
+        set_user_agent(&conn, Some("MyTestAgent/1.0")).unwrap();
 
-        let fetched_config = get_general_config(&conn).unwrap();
+        let fetched_config = get_general_config(&conn, USER).unwrap();
         assert_eq!(fetched_config.fetch_since_hours, 48);
         assert_eq!(fetched_config.image_timeout_seconds, 60);
         assert_eq!(fetched_config.cover_text_enabled, true);
@@ -406,7 +462,6 @@ mod tests {
         assert_eq!(fetched_config.cleanup_after_hours, 72);
         assert_eq!(fetched_config.user_agent, Some("MyTestAgent/1.0".to_string()));
 
-        // Update again
         let updated_config = GeneralConfig {
             fetch_since_hours: 12,
             image_timeout_seconds: 30,
@@ -417,28 +472,42 @@ mod tests {
             cleanup_after_hours: 24,
             user_agent: None,
         };
-        update_general_config(&conn, &updated_config).unwrap();
+        update_general_config(&conn, USER, &updated_config).unwrap();
+        set_user_agent(&conn, Some("   ")).unwrap();
 
-        let fetched_config_2 = get_general_config(&conn).unwrap();
-        assert_eq!(fetched_config_2.fetch_since_hours, 12);
-        assert_eq!(fetched_config_2.image_timeout_seconds, 30);
-        assert_eq!(fetched_config_2.cover_text_enabled, false);
-        assert_eq!(fetched_config_2.cover_text_color, CoverTextColor::White);
-        assert_eq!(fetched_config_2.cover_text_position, CoverTextPosition::BottomRight);
-        assert_eq!(fetched_config_2.cover_text_size, CoverTextSize::Small);
-        assert_eq!(fetched_config_2.cleanup_after_hours, 24);
-        assert_eq!(fetched_config_2.user_agent, None);
-        assert_eq!(get_rss_title(&conn).unwrap(), "Daily Dispatch");
+        let fetched_config_2 = get_general_config(&conn, USER).unwrap();
+        assert_eq!(fetched_config_2, updated_config);
+        assert_eq!(get_rss_title(&conn, USER).unwrap(), "Daily Dispatch");
+    }
+
+    #[test]
+    fn test_general_config_and_title_are_per_user() {
+        let conn = schema_init::init_db(":memory:").unwrap();
+        let other = second_user(&conn);
+        update_rss_title(&conn, USER, "Mine").unwrap();
+        update_general_config(
+            &conn,
+            USER,
+            &GeneralConfig { fetch_since_hours: 6, ..Default::default() },
+        )
+        .unwrap();
+        set_user_agent(&conn, Some("Shared/1.0")).unwrap();
+
+        assert_eq!(get_rss_title(&conn, other).unwrap(), "RSS Digest");
+        let other_config = get_general_config(&conn, other).unwrap();
+        assert_eq!(other_config.fetch_since_hours, 24);
+        assert_eq!(other_config.user_agent.as_deref(), Some("Shared/1.0"));
     }
 
     #[test]
     fn test_schedules_crud_with_categories_and_overrides() {
         let conn = schema_init::init_db(":memory:").unwrap();
-        let cat1 = category_db::add_category(&conn, "Tech").unwrap();
-        let cat2 = category_db::add_category(&conn, "News").unwrap();
+        let cat1 = category_db::add_category(&conn, USER, "Tech").unwrap();
+        let cat2 = category_db::add_category(&conn, USER, "News").unwrap();
 
         add_schedule(
             &conn,
+            USER,
             "0 30 8 * * *",
             "rss",
             "UTC",
@@ -448,7 +517,7 @@ mod tests {
         )
         .unwrap();
 
-        let schedules = get_schedules(&conn).unwrap();
+        let schedules = get_schedules(&conn, USER).unwrap();
         assert_eq!(schedules.len(), 1);
         let sched = &schedules[0];
         let sched_id = sched.id.unwrap();
@@ -460,8 +529,9 @@ mod tests {
         assert_eq!(sched.override_to_email.as_deref(), Some("kindle@example.com"));
         assert_eq!(sched.fetch_since_hours_override, Some(12));
 
-        update_schedule(
+        assert!(update_schedule(
             &conn,
+            USER,
             sched_id,
             "0 0 9 * * *",
             "read_it_later",
@@ -470,9 +540,9 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
+        .unwrap());
 
-        let updated = get_schedules(&conn).unwrap();
+        let updated = get_schedules(&conn, USER).unwrap();
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].cron_expression, "0 0 9 * * *");
         assert_eq!(updated[0].schedule_type, "read_it_later");
@@ -481,8 +551,8 @@ mod tests {
         assert_eq!(updated[0].override_to_email, None);
         assert_eq!(updated[0].fetch_since_hours_override, None);
 
-        delete_schedule(&conn, sched_id).unwrap();
-        assert!(get_schedules(&conn).unwrap().is_empty());
+        assert!(delete_schedule(&conn, USER, sched_id).unwrap());
+        assert!(get_schedules(&conn, USER).unwrap().is_empty());
         let remaining_links: i64 = conn
             .query_row("SELECT COUNT(*) FROM schedule_category", [], |r| r.get(0))
             .unwrap();
@@ -490,9 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn test_schedules_are_isolated_between_users() {
+        let conn = schema_init::init_db(":memory:").unwrap();
+        let other = second_user(&conn);
+        let mine = category_db::add_category(&conn, USER, "Tech").unwrap();
+        add_schedule(&conn, USER, "0 0 8 * * *", "rss", "UTC", &[mine], None, None).unwrap();
+        let id = get_schedules(&conn, USER).unwrap()[0].id.unwrap();
+
+        assert!(get_schedules(&conn, other).unwrap().is_empty());
+        assert!(!update_schedule(&conn, other, id, "0 0 9 * * *", "rss", "UTC", &[], None, None).unwrap());
+        assert!(!delete_schedule(&conn, other, id).unwrap());
+        assert_eq!(get_schedules(&conn, USER).unwrap()[0].category_ids, vec![mine]);
+
+        // Another user's schedule can't be linked to this user's category.
+        assert!(add_schedule(&conn, other, "0 0 8 * * *", "rss", "UTC", &[mine], None, None).is_err());
+        assert!(get_schedules(&conn, other).unwrap().is_empty());
+
+        let all = get_all_schedules(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, USER);
+    }
+
+    #[test]
     fn test_email_config_crud() {
         let conn = schema_init::init_db(":memory:").unwrap();
-        assert!(get_email_config(&conn).unwrap().is_none());
+        let other = second_user(&conn);
+        assert!(get_email_config(&conn, USER).unwrap().is_none());
 
         let cfg = EmailConfig {
             smtp_host: "smtp.example.com".to_string(),
@@ -503,9 +596,10 @@ mod tests {
             to_email: "to@example.com".to_string(),
             enable_auto_send: true,
         };
-        save_email_config(&conn, &cfg).unwrap();
+        save_email_config(&conn, USER, &cfg).unwrap();
+        assert!(get_email_config(&conn, other).unwrap().is_none());
 
-        let loaded = get_email_config(&conn).unwrap().unwrap();
+        let loaded = get_email_config(&conn, USER).unwrap().unwrap();
         assert_eq!(loaded.smtp_host, "smtp.example.com");
         assert_eq!(loaded.smtp_port, 587);
         assert_eq!(loaded.smtp_password, "secret");
@@ -517,9 +611,9 @@ mod tests {
         let mut updated = loaded;
         updated.enable_auto_send = false;
         updated.smtp_port = 465;
-        save_email_config(&conn, &updated).unwrap();
+        save_email_config(&conn, USER, &updated).unwrap();
 
-        let loaded2 = get_email_config(&conn).unwrap().unwrap();
+        let loaded2 = get_email_config(&conn, USER).unwrap().unwrap();
         assert!(!loaded2.enable_auto_send);
         assert_eq!(loaded2.smtp_port, 465);
     }
@@ -528,13 +622,13 @@ mod tests {
     fn test_read_it_later_crud_and_batch_mark_read() {
         let conn = schema_init::init_db(":memory:").unwrap();
 
-        add_read_it_later_article(&conn, "https://example.com/a").unwrap();
+        add_read_it_later_article(&conn, USER, "https://example.com/a").unwrap();
         // Duplicate URL ignored
-        add_read_it_later_article(&conn, "https://example.com/a").unwrap();
-        add_read_it_later_article(&conn, "https://example.com/b").unwrap();
-        add_read_it_later_article(&conn, "https://example.com/c").unwrap();
+        add_read_it_later_article(&conn, USER, "https://example.com/a").unwrap();
+        add_read_it_later_article(&conn, USER, "https://example.com/b").unwrap();
+        add_read_it_later_article(&conn, USER, "https://example.com/c").unwrap();
 
-        let all = get_read_it_later_articles(&conn, false).unwrap();
+        let all = get_read_it_later_articles(&conn, USER, false).unwrap();
         assert_eq!(all.len(), 3);
         assert!(all.iter().all(|a| !a.read));
 
@@ -542,20 +636,38 @@ mod tests {
         let id_b = all.iter().find(|a| a.url.ends_with("/b")).unwrap().id.unwrap();
         let id_c = all.iter().find(|a| a.url.ends_with("/c")).unwrap().id.unwrap();
 
-        update_read_it_later_status(&conn, id_a, true).unwrap();
-        let unread = get_read_it_later_articles(&conn, true).unwrap();
+        assert!(update_read_it_later_status(&conn, USER, id_a, true).unwrap());
+        let unread = get_read_it_later_articles(&conn, USER, true).unwrap();
         assert_eq!(unread.len(), 2);
         assert!(unread.iter().all(|a| a.id != Some(id_a)));
 
         // Empty slice is a no-op
-        mark_articles_as_read(&conn, &[]).unwrap();
-        assert_eq!(get_read_it_later_articles(&conn, true).unwrap().len(), 2);
+        mark_articles_as_read(&conn, USER, &[]).unwrap();
+        assert_eq!(get_read_it_later_articles(&conn, USER, true).unwrap().len(), 2);
 
-        mark_articles_as_read(&conn, &[id_b, id_c]).unwrap();
-        assert!(get_read_it_later_articles(&conn, true).unwrap().is_empty());
+        mark_articles_as_read(&conn, USER, &[id_b, id_c]).unwrap();
+        assert!(get_read_it_later_articles(&conn, USER, true).unwrap().is_empty());
 
-        delete_read_it_later_article(&conn, id_a).unwrap();
-        assert_eq!(get_read_it_later_articles(&conn, false).unwrap().len(), 2);
+        assert!(delete_read_it_later_article(&conn, USER, id_a).unwrap());
+        assert_eq!(get_read_it_later_articles(&conn, USER, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_read_it_later_is_isolated_between_users() {
+        let conn = schema_init::init_db(":memory:").unwrap();
+        let other = second_user(&conn);
+        add_read_it_later_article(&conn, USER, "https://example.com/a").unwrap();
+        // The same URL may be saved independently by another user.
+        add_read_it_later_article(&conn, other, "https://example.com/a").unwrap();
+        let mine = get_read_it_later_articles(&conn, USER, false).unwrap();
+        let theirs = get_read_it_later_articles(&conn, other, false).unwrap();
+        assert_eq!((mine.len(), theirs.len()), (1, 1));
+        let id = mine[0].id.unwrap();
+
+        assert!(!update_read_it_later_status(&conn, other, id, true).unwrap());
+        mark_articles_as_read(&conn, other, &[id]).unwrap();
+        assert!(!delete_read_it_later_article(&conn, other, id).unwrap());
+        assert_eq!(get_read_it_later_articles(&conn, USER, true).unwrap().len(), 1);
     }
 
     #[test]
