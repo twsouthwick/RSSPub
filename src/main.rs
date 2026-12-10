@@ -15,6 +15,7 @@ mod util;
 mod handlers;
 mod routes;
 mod templates;
+mod summary;
 
 use crate::models::AppState;
 use std::net::SocketAddr;

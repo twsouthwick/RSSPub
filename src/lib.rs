@@ -18,3 +18,4 @@ pub mod handlers;
 pub mod routes;
 pub mod scheduler;
 pub mod templates;
+mod summary;

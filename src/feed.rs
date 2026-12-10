@@ -130,7 +130,15 @@ pub async fn filter_items(
             .or_else(|| feed.title.map(|t| t.content))
             .unwrap_or_else(|| "Unknown Source".to_string());
         for entry in feed.entries {
-            if let Some(pub_date) = entry.published.or(entry.updated) {
+            if let Some(date) = entry.published.as_ref().or(entry.updated.as_ref()) {
+                let nanos = date.timestamp().as_nanosecond();
+                let Some(pub_date) = DateTime::from_timestamp(
+                    nanos.div_euclid(1_000_000_000) as i64,
+                    nanos.rem_euclid(1_000_000_000) as u32,
+                ) else {
+                    warn!("Skipping feed entry with out-of-range publication date: {}", entry.id);
+                    continue;
+                };
                 if pub_date >= since {
                     let title = entry
                         .title
@@ -209,4 +217,34 @@ pub async fn filter_items(
     articles.sort_by(|a, b| b.pub_date.cmp(&a.pub_date));
 
     articles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn filters_feed_dates_without_losing_pre_epoch_fractional_seconds() {
+        let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+            <title>Feed</title><id>urn:feed</id>
+            <entry><title>Keep</title><id>urn:keep</id>
+                <published>1969-12-31T23:59:59.750Z</published></entry>
+            <entry><title>Skip</title><id>urn:skip</id>
+                <updated>1969-12-31T23:59:59.250Z</updated></entry>
+        </feed>"#;
+        let feed = FeedWrapper {
+            feed: parser::parse(&atom[..]).unwrap(),
+            position: 0,
+            limit: 0,
+            processor: None,
+            name: None,
+            category: None,
+        };
+        let articles = filter_items(
+            vec![feed], vec![], DateTime::from_timestamp(-1, 500_000_000).unwrap(),
+        ).await;
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].title, "Keep");
+        assert_eq!(articles[0].pub_date, DateTime::from_timestamp(-1, 750_000_000).unwrap());
+    }
 }

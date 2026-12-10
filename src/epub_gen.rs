@@ -70,6 +70,26 @@ pub(crate) async fn generate_epub_data_with_title<W: Write + Seek + Send + 'stat
     cover_text: CoverTextConfig,
     base_title: &str,
 ) -> Result<()> {
+    let filenames = chapter_filenames(articles.len());
+    let summary = crate::summary::generate(articles, &filenames).await?;
+    generate_epub_data_with_summary(
+        articles, output, image_timeout_seconds, cover_text, base_title, filenames, summary,
+    ).await
+}
+
+fn chapter_filenames(count: usize) -> HashMap<usize, String> {
+    (0..count).map(|i| (i, format!("chapter_{i}.xhtml"))).collect()
+}
+
+async fn generate_epub_data_with_summary<W: Write + Seek + Send + 'static>(
+    articles: &[Article],
+    output: W,
+    image_timeout_seconds: i32,
+    cover_text: CoverTextConfig,
+    base_title: &str,
+    mut article_filenames: HashMap<usize, String>,
+    summary: Option<String>,
+) -> Result<()> {
     use crate::models::epub_message::{CompletionMessage, EpubPart};
     use crate::util;
     use std::collections::HashMap;
@@ -90,11 +110,6 @@ pub(crate) async fn generate_epub_data_with_title<W: Write + Seek + Send + 'stat
     };
 
     let source_toc_filenames = build_source_toc_filenames(&sources);
-
-    let mut article_filenames = HashMap::new();
-    for (i, _article) in articles.iter().enumerate() {
-        article_filenames.insert(i, format!("chapter_{}.xhtml", i));
-    }
 
     let has_master_toc = sources.len() > 1;
     let mut next_seq_id = usize::from(has_master_toc);
@@ -163,6 +178,14 @@ pub(crate) async fn generate_epub_data_with_title<W: Write + Seek + Send + 'stat
                 }
                 Err(e) => info!("Failed to read cover image: {}", e),
             }
+        }
+
+        if let Some(summary) = summary {
+            builder.add_content(
+                EpubContent::new("summary.xhtml", summary.as_bytes())
+                    .title("Topic Summary")
+                    .reftype(ReferenceType::Text),
+            ).map_err(|e| anyhow::anyhow!("Failed to add topic summary: {e}"))?;
         }
 
         let mut current_seq = 0;
@@ -443,6 +466,39 @@ fn build_source_toc_filenames(sources: &[String]) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{build_source_toc_filenames, resolve_epub_language, sanitize_source_slug};
+
+    #[tokio::test]
+    async fn summary_is_optional_and_precedes_article_content_in_epub_navigation() {
+        use super::{Article, ArticleSource, CoverTextConfig, chapter_filenames, generate_epub_data_with_summary};
+        use std::io::Read;
+
+        let articles = [Article {
+            title: "Article".into(),
+            link: "https://example.com/article".into(),
+            content: "<p>Body</p>".into(),
+            pub_date: chrono::Utc::now(),
+            article_source: ArticleSource { source: "Feed".into(), position: 0, category: None },
+        }];
+        for enabled in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let summary = enabled.then(|| "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Topic Summary</h1><a href=\"chapter_0.xhtml\">Article</a></body></html>".to_string());
+            generate_epub_data_with_summary(
+                &articles, file.reopen().unwrap(), 10, CoverTextConfig::default(), "Digest",
+                chapter_filenames(articles.len()), summary,
+            ).await.unwrap();
+            let mut archive = zip::ZipArchive::new(file.reopen().unwrap()).unwrap();
+            let has_summary = archive.by_name("OEBPS/summary.xhtml").is_ok();
+            assert_eq!(has_summary, enabled);
+            assert!(archive.by_name("OEBPS/chapter_0.xhtml").is_ok());
+            let mut navigation = String::new();
+            archive.by_name("OEBPS/toc.ncx").unwrap().read_to_string(&mut navigation).unwrap();
+            if enabled {
+                assert!(navigation.find("summary.xhtml").unwrap() < navigation.find("chapter_0.xhtml").unwrap());
+            } else {
+                assert!(!navigation.contains("summary.xhtml"));
+            }
+        }
+    }
 
     #[test]
     fn uses_default_epub_language_when_env_missing() {

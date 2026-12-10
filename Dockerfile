@@ -2,7 +2,7 @@ FROM rust:slim-trixie AS builder
 
 WORKDIR /usr/src/rsspub
 
-RUN apt-get update && apt-get install -y pkg-config build-essential && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y pkg-config build-essential libssl-dev && rm -rf /var/lib/apt/lists/*
 
 COPY . .
 
@@ -25,7 +25,7 @@ FROM debian:trixie-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates libssl3t64 && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/src/rsspub/target/release/rsspub /usr/local/bin/rsspub
 

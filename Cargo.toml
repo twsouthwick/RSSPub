@@ -3,8 +3,12 @@ name = "rsspub"
 version = "0.110.1"
 edition = "2024"
 
+[workspace]
+members = ["crates/rsspub-summary"]
+resolver = "3"
+
 [dependencies]
-feed-rs = "3.0.0"
+feed-rs = "3.1.0"
 reqwest = { version = "0.13.4", features = ["json", "blocking", "cookies", "rustls", "charset"],default-features = false }
 tokio = { version = "1.52", features = ["full"] }
 epub-builder = "0.8.3"
@@ -38,6 +42,8 @@ url = "2.5.8"
 askama = "0.16.0"
 arc-swap = "1.9.1"
 ab_glyph = "0.2.32"
+rsspub-summary = { path = "crates/rsspub-summary" }
+serde_json = "1.0"
 
 [features]
 default = []
@@ -46,7 +52,6 @@ alternative-alloc = ["tikv-jemallocator","tikv-jemalloc-ctl"]
 
 [dev-dependencies]
 zip = "9.9.0"
-serde_json = "1.0"
 http-body-util = "0.1"
 
 [profile.release]

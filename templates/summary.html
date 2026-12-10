@@ -1,0 +1,14 @@
+<h1>Topic Summary</h1>
+<p>AI-generated summaries may contain mistakes. Follow the links to read the full articles.</p>
+{% for topic in topics %}
+<h2>{{ topic.title }}</h2>
+<ul>
+{% for article in topic.articles %}
+<li>
+    <p><a href="{{ article.chapter }}">{{ article.title }}</a></p>
+    <p>{{ article.summary }}</p>
+    {% if let Some(url) = article.original %}<p><a href="{{ url }}">Original article online</a></p>{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% endfor %}

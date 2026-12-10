@@ -131,6 +131,40 @@ You can configure the application using environment variables:
 
 If these variables are set, the Web UI and API (except `/opds`) will require authentication.
 
+### AI topic summaries (optional)
+
+Set `RSSPUB_SUMMARY_MODE=copilot` to add a **Topic Summary** page to generated
+RSS and Read It Later EPUBs. Summaries are off by default. The page groups
+articles by topic and links to each full chapter and its original web page.
+
+```env
+RSSPUB_SUMMARY_MODE=copilot
+```
+
+For GitHub-hosted models, the Copilot runtime discovers credentials such as
+`COPILOT_GITHUB_TOKEN`; an existing Copilot CLI login is not required.
+`RSSPUB_SUMMARY_MODEL` is optional and overrides the runtime's model choice.
+
+To use your own provider, set the model and `RSSPUB_SUMMARY_BYOK` to a JSON
+object with [Copilot SDK provider settings](https://docs.github.com/en/copilot/how-tos/copilot-sdk/auth/byok):
+
+```env
+RSSPUB_SUMMARY_MODE=copilot
+RSSPUB_SUMMARY_MODEL=your-model
+RSSPUB_SUMMARY_BYOK='{"type":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"your-provider-key"}'
+```
+
+The Copilot CLI's `COPILOT_PROVIDER_*` variables do not configure RSSPub's
+embedded runtime. Pass these variables to the application or its container,
+and keep provider keys out of source control.
+
+When enabled, RSSPub sends each included article's title, source, and full
+extracted text to the selected model. Long articles may be sent on their own
+to keep requests smaller. No tools or browsing are enabled. Model output may
+be inaccurate. If summarization fails, for example because an article exceeds
+the model's context limit, EPUB generation reports the error rather than
+omitting the requested page.
+
 
 ### Read It Later
 
