@@ -274,13 +274,18 @@ struct ModelArticleSummary {
 }
 
 impl ModelDigest {
+    /// Drops empty topics and names unlabeled ones; article coverage is validated afterwards.
     fn into_digest(self) -> Digest {
         Digest {
             topics: self
                 .topics
                 .into_iter()
+                .filter(|topic| !topic.articles.is_empty())
                 .map(|topic| Topic {
-                    title: topic.title,
+                    title: match topic.title.trim() {
+                        "" => "Other".to_owned(),
+                        title => title.to_owned(),
+                    },
                     articles: topic
                         .articles
                         .into_iter()
@@ -308,9 +313,10 @@ fn response_schema() -> serde_json::Value {
                     "additionalProperties": false,
                     "required": ["title", "articles"],
                     "properties": {
-                "title": {"type": "string"},
+                        "title": {"type": "string", "minLength": 1},
                         "articles": {
                             "type": "array",
+                            "minItems": 1,
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
@@ -476,6 +482,18 @@ mod tests {
         assert_eq!(digest.topics[0].articles[0].article_id, "feed:item/1");
         assert_eq!(digest.topics[0].articles[0].summary, "A discovery");
         assert!(serde_json::from_str::<ModelDigest>(r#"{"topics":[],"unexpected":true}"#).is_err());
+    }
+
+    #[test]
+    fn normalizes_empty_and_unlabeled_model_topics() {
+        let response: ModelDigest = serde_json::from_str(
+            r#"{"topics":[{"title":"Empty","articles":[]},{"title":"  ","articles":[{"article_id":"a","summary":"S"}]}]}"#,
+        )
+        .unwrap();
+        let digest = response.into_digest();
+        assert_eq!(digest.topics.len(), 1);
+        assert_eq!(digest.topics[0].title, "Other");
+        assert_eq!(digest.topics[0].articles[0].article_id, "a");
     }
 
     #[test]
