@@ -9,25 +9,11 @@ class ApiError extends Error {
 }
 
 export async function api(url: string, method = "GET", body: any = null) {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  const auth = get(authHeader);
-  if (auth) {
-    headers["Authorization"] = auth;
-  }
-
-  const options: RequestInit = { method, headers };
-  if (body) {
-    options.body = JSON.stringify(body);
-  }
-
-  const res = await fetch(url, options);
-
-  if (res.status === 401) {
-    window.dispatchEvent(new CustomEvent("unauthorized"));
-    throw new ApiError("Unauthorized");
-  }
+  const res = await apiFetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
 
   if (!res.ok) {
     const text = await res.text();
@@ -36,4 +22,21 @@ export async function api(url: string, method = "GET", body: any = null) {
 
   const text = await res.text();
   return text ? JSON.parse(text) : null;
+}
+
+/** Fetches with the saved Basic credentials (sign-in sessions use cookies). */
+export async function apiFetch(url: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  const auth = get(authHeader);
+  if (auth) {
+    headers.set("Authorization", auth);
+  }
+
+  const res = await fetch(url, { ...init, headers });
+
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent("unauthorized"));
+    throw new ApiError("Unauthorized");
+  }
+  return res;
 }

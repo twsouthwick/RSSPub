@@ -1,7 +1,8 @@
+use crate::auth::CurrentUser;
 use crate::models::{
     AddReadItLaterRequest, AppState, ReadItLaterArticle, UpdateReadItLaterStatusRequest,
 };
-use crate::{db, email, processor, util};
+use crate::{db, scheduler};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -9,37 +10,33 @@ use reqwest::Url;
 use std::sync::Arc;
 use tracing::info;
 
+fn internal(e: impl ToString) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn not_found() -> (StatusCode, String) {
+    (StatusCode::NOT_FOUND, "Article not found".to_string())
+}
+
 pub async fn list_read_it_later(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
 ) -> Result<Json<Vec<ReadItLaterArticle>>, (StatusCode, String)> {
-    let db = state.db.lock().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB lock failed".to_string(),
-        )
-    })?;
-    let articles = db::get_read_it_later_articles(&db, false)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let db = state.db.lock().map_err(|_| internal("DB lock failed"))?;
+    let articles = db::get_read_it_later_articles(&db, user.id, false).map_err(internal)?;
     Ok(Json(articles))
 }
 
 pub async fn add_read_it_later(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Json(payload): Json<AddReadItLaterRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let db = state.db.lock().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB lock failed".to_string(),
-        )
-    })?;
-    let is_valid = is_valid_web_url(&payload.url);
-    if is_valid {
-        db::add_read_it_later_article(&db, &payload.url)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else {
+    if !is_valid_web_url(&payload.url) {
         return Ok(StatusCode::BAD_REQUEST);
     }
+    let db = state.db.lock().map_err(|_| internal("DB lock failed"))?;
+    db::add_read_it_later_article(&db, user.id, &payload.url).map_err(internal)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -52,109 +49,56 @@ fn is_valid_web_url(input: &str) -> bool {
 
 pub async fn update_read_it_later_status(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Path(id): Path<i64>,
     Json(payload): Json<UpdateReadItLaterStatusRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let db = state.db.lock().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB lock failed".to_string(),
-        )
-    })?;
-    db::update_read_it_later_status(&db, id, payload.read)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(StatusCode::OK)
+    let db = state.db.lock().map_err(|_| internal("DB lock failed"))?;
+    if db::update_read_it_later_status(&db, user.id, id, payload.read).map_err(internal)? {
+        Ok(StatusCode::OK)
+    } else {
+        Err(not_found())
+    }
 }
 
 pub async fn delete_read_it_later(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let db = state.db.lock().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB lock failed".to_string(),
-        )
-    })?;
-    db::delete_read_it_later_article(&db, id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(StatusCode::NO_CONTENT)
+    let db = state.db.lock().map_err(|_| internal("DB lock failed"))?;
+    if db::delete_read_it_later_article(&db, user.id, id).map_err(internal)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found())
+    }
 }
 
 pub async fn deliver_read_it_later(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
 ) -> Result<StatusCode, (StatusCode, String)> {
     info!("Received request to deliver Read It Later articles");
 
-    let articles = {
-        let db = state.db.lock().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "DB lock failed".to_string(),
-            )
-        })?;
-        db::get_read_it_later_articles(&db, true) // fetching only unread
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    let has_unread = {
+        let db = state.db.lock().map_err(|_| internal("DB lock failed"))?;
+        !db::get_read_it_later_articles(&db, user.id, true)
+            .map_err(internal)?
+            .is_empty()
     };
 
-    if articles.is_empty() {
+    if !has_unread {
         return Err((
             StatusCode::BAD_REQUEST,
             "No unread articles to deliver.".to_string(),
         ));
     }
-    let article_ids: Vec<i64> = articles.iter().filter_map(|a| a.id).collect();
 
     let db_clone = state.db.clone();
     tokio::spawn(async move {
         info!("Starting background Read It Later EPUB generation...");
-        let (image_timeout, cover_text) = {
-            match db_clone.lock() {
-                Ok(conn) => match db::get_general_config(&conn) {
-                    Ok(cfg) => {
-                        let cover_text = processor::cover_text_config_from_general_config(
-                            &cfg,
-                            Some(processor::READ_IT_LATER_COVER_TEXT_CONTEXT.to_string()),
-                        );
-                        (cfg.image_timeout_seconds, cover_text)
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to fetch config, using default timeout: {}", e);
-                        (45, Default::default())
-                    }
-                },
-                Err(_) => {
-                    tracing::error!("Failed to lock DB for config, using default timeout");
-                    (45, Default::default())
-                }
-            }
-        };
-        match processor::generate_read_it_later_epub(articles, util::EPUB_OUTPUT_DIR, image_timeout, cover_text)
-            .await
-        {
-            Ok(filename) => {
-                info!("Background generation completed successfully: {}", filename);
-                if !article_ids.is_empty() {
-                    match db_clone.lock() {
-                        Ok(conn) => {
-                            if let Err(e) = db::mark_articles_as_read(&conn, &article_ids) {
-                                tracing::error!("Failed to mark articles as read: {}", e);
-                            } else {
-                                info!("Marked {} articles as read", article_ids.len());
-                            }
-                        }
-                        Err(_) => tracing::error!("Failed to lock DB to mark articles as read"),
-                    }
-                }
-
-                match email::check_and_send_email(db_clone, &filename, None).await {
-                    Ok(_ok) => {}
-                    Err(_error) => {}
-                }
-            }
-            Err(e) => {
-                tracing::error!("Failed to generate EPUB: {}", e);
-            }
+        if let Err(e) = scheduler::run_read_it_later_generation(db_clone, user.id, None).await {
+            tracing::error!("Failed to generate EPUB: {}", e);
         }
     });
 

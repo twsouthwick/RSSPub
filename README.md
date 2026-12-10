@@ -20,7 +20,7 @@ It also serves an OPDS feed, making it easy to download the generated EPUBs dire
 - **Email Delivery:** Automatically send generated EPUBs to a configured email address.
 - **Latest Downloads** Fetch the latest generated epub directly via (`hostname/downloads/latest_rss.epub`) and (`hostname/downloads/latest_readlater.epub`)
 - **Scheduling:** Automated generation based on cron expressions.
-- **Authentication:** Optional Basic Authentication to protect your instance.
+- **Authentication:** Optional Basic Authentication, or multiple users with isolated data through OpenID Connect (with group/role-based access).
 - **Performance:** Built with Rust, Axum, and Tokio for high performance and low resource usage.
 
 ## Roadmap
@@ -130,6 +130,79 @@ You can configure the application using environment variables:
     -   `plaintext`: Uses an unencrypted connection.
 
 If these variables are set, the Web UI and API (except `/opds`) will require authentication.
+Basic Authentication is used only when OpenID Connect (below) is not configured.
+
+### Multiple users (OpenID Connect)
+
+RSSPub can sign people in with an OpenID Connect provider such as Authelia,
+Keycloak, Authentik or Pocket ID. Each account gets its own feeds, categories,
+schedules, Read It Later list, email settings, cover, title and generated EPUBs.
+
+| Variable | Description |
+|---|---|
+| `RPUB_PUBLIC_URL` | **Required.** The URL people use to reach RSSPub, e.g. `https://rss.example.com`. The redirect URI is `<RPUB_PUBLIC_URL>/auth/callback`. |
+| `RPUB_OIDC_ISSUER_URL` | **Required.** Your provider's issuer URL, e.g. `https://auth.example.com`. |
+| `RPUB_OIDC_CLIENT_ID` | **Required.** The client ID registered with the provider. |
+| `RPUB_OIDC_CLIENT_SECRET` | The client secret (omit for public clients). |
+| `RPUB_OIDC_OWNER_EMAIL` | The account with this verified email adopts the data that existed before multi-user support, on its first sign-in. |
+| `RPUB_OIDC_ADMIN_GROUPS` | Comma-separated groups or roles whose members are administrators. |
+| `RPUB_OIDC_ALLOWED_GROUPS` | Comma-separated groups or roles allowed to sign in. Members of admin groups are always allowed. When unset, anyone your provider authenticates gets an account. |
+| `RPUB_OIDC_ADMIN_EMAILS` | Comma-separated verified emails of additional administrators. The owner is always an administrator. |
+| `RPUB_OIDC_GROUPS_CLAIM` | Claim containing groups or roles. Defaults to `groups`; use dots for nested claims such as `realm_access.roles`. |
+| `RPUB_OIDC_SCOPES` | Scopes to request. Defaults to `openid email profile`, plus `groups` when group settings are used. |
+
+Groups are read from the ID token or, if it doesn't contain them, from the
+userinfo endpoint, and are stored each time someone signs in. Access is checked
+against the stored groups on every request, so changing the allowed groups
+takes effect immediately. If someone is removed from a group at your provider,
+RSSPub learns about it at their next sign-in, which also ends their other
+sessions; sign-in sessions otherwise last 30 days, and API tokens remain valid
+until revoked.
+
+Administrators manage instance-wide settings: domain overrides and the HTTP
+User-Agent. Everything else belongs to each user.
+
+**Authelia example**
+
+```yaml
+identity_providers:
+  oidc:
+    clients:
+      - client_id: rsspub
+        client_name: RSSPub
+        client_secret: '$pbkdf2-sha512$310000$...'  # hash of RPUB_OIDC_CLIENT_SECRET
+        authorization_policy: two_factor
+        require_pkce: true
+        pkce_challenge_method: S256
+        redirect_uris:
+          - https://rss.example.com/auth/callback
+        scopes: [openid, email, profile, groups]
+        response_types: [code]
+        grant_types: [authorization_code]
+        token_endpoint_auth_method: client_secret_basic
+```
+
+```env
+RPUB_PUBLIC_URL=https://rss.example.com
+RPUB_OIDC_ISSUER_URL=https://auth.example.com
+RPUB_OIDC_CLIENT_ID=rsspub
+RPUB_OIDC_CLIENT_SECRET=the-unhashed-secret
+RPUB_OIDC_OWNER_EMAIL=you@example.com
+RPUB_OIDC_ALLOWED_GROUPS=rsspub
+RPUB_OIDC_ADMIN_GROUPS=rsspub-admins
+```
+
+**E-readers, OPDS, shortcuts and the browser extension** can't use the
+sign-in page. Create a token under **API Tokens** and enter it as the password
+(any username) or send it as `Authorization: Bearer <token>`. With OpenID
+Connect, OPDS and EPUB downloads always require a token or session.
+
+**Upgrading:** on first start, RSSPub backs up the database to
+`db/rpub.db.pre-multi-user-<timestamp>.bak` and assigns all existing data to a
+local account. Basic Authentication keeps working with that account. After you
+enable OpenID Connect, it is adopted by `RPUB_OIDC_OWNER_EMAIL`; until then its
+schedules keep running but nobody can sign in to it. SMTP passwords are still
+stored in the database unencrypted.
 
 ### AI topic summaries (optional)
 
@@ -195,7 +268,8 @@ You can easily add articles from your Android phone using the [HTTP Shortcuts](h
 3.  **Authentication (if enabled):**
     -   Go to "Authentication" section of the shortcut settings.
     -   Select "Basic Authentication".
-    -   Enter your `RPUB_USERNAME` and `RPUB_PASSWORD`.
+    -   Enter your `RPUB_USERNAME` and `RPUB_PASSWORD`, or with OpenID Connect,
+        any username and an API token as the password.
 4.  **Usage:**
     -   When browsing an article in Chrome or any app, tap **Share**.
     -   Select **HTTP Shortcuts**.

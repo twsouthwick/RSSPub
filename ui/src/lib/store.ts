@@ -25,6 +25,18 @@ export const downloads = writable<string[]>([]);
 export const emailConfig = writable<EmailConfig | null>(null);
 
 export const isLoginVisible = writable<boolean>(false);
+
+export type AuthMode = "none" | "basic" | "oidc";
+export interface CurrentUser {
+  id: number;
+  name: string | null;
+  email: string | null;
+  is_admin: boolean;
+  groups: string[];
+  mode: AuthMode;
+}
+export const authMode = writable<AuthMode | null>(null);
+export const currentUser = writable<CurrentUser | null>(null);
 export const popup = writable<{
   visible: boolean;
   title: string;

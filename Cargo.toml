@@ -44,6 +44,9 @@ arc-swap = "1.9.1"
 ab_glyph = "0.2.32"
 rsspub-summary = { path = "crates/rsspub-summary" }
 serde_json = "1.0"
+openidconnect = { version = "4", default-features = false }
+sha2 = "0.10"
+rand = "0.10"
 
 [features]
 default = []
@@ -53,6 +56,7 @@ alternative-alloc = ["tikv-jemallocator","tikv-jemalloc-ctl"]
 [dev-dependencies]
 zip = "9.9.0"
 http-body-util = "0.1"
+hmac = "0.12"
 
 [profile.release]
 opt-level = 3          # Maximum CPU optimization, loop unrolling, and autovectorization

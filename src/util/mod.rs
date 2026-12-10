@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use regex::Regex;
 use ammonia::Builder;
@@ -8,9 +9,51 @@ pub use client::get_client;
 
 pub const EPUB_OUTPUT_DIR: &str = "epubs";
 pub const COVER_LOCATION: &str = "static/cover.jpg";
+pub const COVERS_DIR: &str = "db/covers";
 pub const DEFAULT_RSS_TITLE: &str = "RSS Digest";
 pub const EPUB_TIMESTAMP_FORMAT: &str = "%Y%m%d_%H%M%S";
 pub const READ_IT_LATER_SLUG: &str = "read_it_later";
+
+/// Each user's generated EPUBs live in their own directory.
+pub fn user_epub_dir(user_id: i64) -> PathBuf {
+    Path::new(EPUB_OUTPUT_DIR).join(user_id.to_string())
+}
+
+pub fn user_custom_cover_path(user_id: i64) -> PathBuf {
+    Path::new(COVERS_DIR).join(format!("{user_id}.jpg"))
+}
+
+/// The user's uploaded cover, or the default cover.
+pub fn user_cover_path(user_id: i64) -> PathBuf {
+    let custom = user_custom_cover_path(user_id);
+    if custom.exists() { custom } else { PathBuf::from(COVER_LOCATION) }
+}
+
+/// Moves EPUBs generated before per-user directories existed into the local user's directory.
+pub fn move_legacy_epubs(output_dir: &Path, owner_dir: &Path) -> std::io::Result<usize> {
+    let mut moved = 0;
+    let Ok(entries) = std::fs::read_dir(output_dir) else {
+        return Ok(0);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "epub") {
+            std::fs::create_dir_all(owner_dir)?;
+            std::fs::rename(&path, owner_dir.join(entry.file_name()))?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// Accepts only plain EPUB file names, so requests can't escape a user's directory.
+pub fn is_safe_epub_name(name: &str) -> bool {
+    name.ends_with(".epub")
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 pub fn clean_html(html: &str) -> String {
     let mut builder = Builder::new();
     builder.add_tags(&[

@@ -18,11 +18,18 @@ pub struct OpdsEntry<'a> {
     pub download_url: String,
 }
 
-pub async fn generate_opds_feed(base_url: &str, dir_path: &str) -> Result<String> {
+pub async fn generate_opds_feed(base_url: &str, dir_path: &std::path::Path) -> Result<String> {
     let mut entries = Vec::new();
-    let mut dir = fs::read_dir(dir_path).await?;
+    let mut dir = match fs::read_dir(dir_path).await {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
 
-    while let Some(entry) = dir.next_entry().await? {
+    while let Some(entry) = match dir.as_mut() {
+        Some(dir) => dir.next_entry().await?,
+        None => None,
+    } {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("epub") {
             if let Ok(metadata) = fs::metadata(&path).await {

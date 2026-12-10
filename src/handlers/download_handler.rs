@@ -1,29 +1,36 @@
+use std::path::Path as FsPath;
 use std::sync::{Arc, LazyLock};
 use axum::body::Body;
 use axum::Json;
-use axum::http::{header, StatusCode};
-use axum::extract::State;
+use axum::http::{header, Request, StatusCode};
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 use tracing::info;
+use crate::auth::CurrentUser;
 use crate::models::{AppState, GenerateRequest};
 use crate::{email, processor, util};
 use crate::db::feed_db;
 
-pub async fn list_downloads() -> Result<Json<Vec<String>>, (StatusCode, String)> {
-    list_downloads_in_dir(util::EPUB_OUTPUT_DIR).await
+pub async fn list_downloads(user: CurrentUser) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+    list_downloads_in_dir(&util::user_epub_dir(user.id)).await
 }
 
-async fn list_downloads_in_dir(dir_path: &str) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+async fn list_downloads_in_dir(dir_path: &FsPath) -> Result<Json<Vec<String>>, (StatusCode, String)> {
     let mut files = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir_path)
-        .await
-        .map_err(|e| {
-            (
+    let mut entries = match tokio::fs::read_dir(dir_path).await {
+        Ok(entries) => entries,
+        // Users who haven't generated anything yet have no directory.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Json(files)),
+        Err(e) => {
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to read downloads: {}", e),
-            )
-        })?;
+            ))
+        }
+    };
 
     while let Some(entry) = entries.next_entry().await.map_err(|e| {
         (
@@ -42,8 +49,26 @@ async fn list_downloads_in_dir(dir_path: &str) -> Result<Json<Vec<String>>, (Sta
     Ok(Json(files))
 }
 
+/// Serves one of the current user's EPUBs.
+pub async fn serve_epub(
+    user: CurrentUser,
+    Path(filename): Path<String>,
+    request: Request<Body>,
+) -> Result<Response, (StatusCode, String)> {
+    if !util::is_safe_epub_name(&filename) {
+        return Err((StatusCode::NOT_FOUND, "Not found".to_string()));
+    }
+    let path = util::user_epub_dir(user.id).join(&filename);
+    let response = ServeFile::new(path)
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    Ok(response.into_response())
+}
+
 pub async fn generate_epub_adhoc(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Json(payload): Json<GenerateRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     info!("Received request to generate EPUB");
@@ -55,9 +80,7 @@ pub async fn generate_epub_adhoc(
                 "DB lock failed".to_string(),
             )
         })?;
-        let stored_feeds =
-            feed_db::get_feeds(&db).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        stored_feeds
+        feed_db::get_feeds(&db, user.id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     } else {
         payload.feeds
     };
@@ -73,14 +96,12 @@ pub async fn generate_epub_adhoc(
 
     tokio::spawn(async move {
         info!("Starting background EPUB generation...");
-        match processor::generate_and_save(feeds_to_fetch, &db_clone, util::EPUB_OUTPUT_DIR, None, None).await
+        let output_dir = util::user_epub_dir(user.id);
+        match processor::generate_and_save(user.id, feeds_to_fetch, &db_clone, &output_dir, None, None).await
         {
             Ok(filename) => {
                 info!("Background generation completed successfully: {}", filename);
-                match  email::check_and_send_email(db_clone, &filename, None).await {
-                    Ok(_ok) => {}
-                    Err(_error) => {}
-                }
+                let _ = email::check_and_send_email(db_clone, user.id, &filename, None).await;
             }
             Err(e) => {
                 tracing::error!("Failed to error: {}", e);
@@ -91,32 +112,33 @@ pub async fn generate_epub_adhoc(
     Ok(StatusCode::ACCEPTED)
 }
 
-
-pub async fn download_latest_rss() -> Result<Response, (StatusCode, String)> {
-    download_latest_in_dir(util::EPUB_OUTPUT_DIR, false).await
+pub async fn download_latest_rss(user: CurrentUser) -> Result<Response, (StatusCode, String)> {
+    download_latest_in_dir(&util::user_epub_dir(user.id), false).await
 }
 
-
-pub async fn download_latest_readlater() -> Result<Response, (StatusCode, String)> {
-    download_latest_in_dir(util::EPUB_OUTPUT_DIR, true).await
+pub async fn download_latest_readlater(user: CurrentUser) -> Result<Response, (StatusCode, String)> {
+    download_latest_in_dir(&util::user_epub_dir(user.id), true).await
 }
 
 async fn download_latest_in_dir(
-    dir_path: &str,
+    dir_path: &FsPath,
     read_it_later: bool,
 ) -> Result<Response, (StatusCode, String)> {
     static EPUB_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^([a-z0-9_-]+)_([0-9]{8}_[0-9]{6})\.epub$").unwrap()
     });
+    let not_found = || (StatusCode::NOT_FOUND, "No matching EPUB files found".to_string());
     let mut matching_files = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir_path)
-        .await
-        .map_err(|e| {
-            (
+    let mut entries = match tokio::fs::read_dir(dir_path).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
+        Err(e) => {
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to read downloads directory: {}", e),
-            )
-        })?;
+            ))
+        }
+    };
 
     while let Some(entry) = entries.next_entry().await.map_err(|e| {
         (
@@ -133,10 +155,7 @@ async fn download_latest_in_dir(
         }
     }
 
-    let (_, latest_filename) = matching_files.into_iter().max().ok_or((
-        StatusCode::NOT_FOUND,
-        "No matching EPUB files found".to_string(),
-    ))?;
+    let (_, latest_filename) = matching_files.into_iter().max().ok_or_else(not_found)?;
 
     let redirect_path = format!("/epubs/{}", latest_filename);
 
@@ -162,7 +181,7 @@ mod tests {
         std::fs::File::create(dir.path().join("ignore.txt")).unwrap();
         std::fs::File::create(dir.path().join("temp.epub.part")).unwrap();
 
-        let Json(files) = list_downloads_in_dir(dir.path().to_str().unwrap())
+        let Json(files) = list_downloads_in_dir(dir.path())
             .await
             .unwrap();
         assert_eq!(
@@ -174,19 +193,24 @@ mod tests {
             ]
         );
 
-        let err = list_downloads_in_dir("/nonexistent_rpub_downloads_dir")
+        // A user without generated EPUBs has an empty list.
+        let Json(files) = list_downloads_in_dir(FsPath::new("/nonexistent_rpub_downloads_dir"))
             .await
-            .unwrap_err();
-        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+            .unwrap();
+        assert!(files.is_empty());
     }
 
     #[tokio::test]
     async fn test_download_latest_in_dir() {
         let dir = TempDir::new().unwrap();
-        let dir_str = dir.path().to_str().unwrap();
+        let dir_str = dir.path();
 
-        // 404 when no matching file
+        // 404 when no matching file or directory
         let err = download_latest_in_dir(dir_str, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = download_latest_in_dir(&dir_str.join("missing"), false)
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);

@@ -38,6 +38,8 @@ pub struct CoverTextConfig {
     pub position: CoverTextPosition,
     pub size: CoverTextSize,
     pub context: Option<String>,
+    /// Cover image to use; defaults to [`util::COVER_LOCATION`].
+    pub image_path: Option<std::path::PathBuf>,
 }
 
 impl Default for CoverTextConfig {
@@ -48,6 +50,7 @@ impl Default for CoverTextConfig {
             position: CoverTextPosition::default(),
             size: CoverTextSize::default(),
             context: None,
+            image_path: None,
         }
     }
 }
@@ -158,9 +161,12 @@ async fn generate_epub_data_with_summary<W: Write + Seek + Send + 'static>(
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        let cover_path = util::COVER_LOCATION;
-        if std::path::Path::new(cover_path).exists() {
-            match std::fs::read(cover_path) {
+        let cover_path = cover_text
+            .image_path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from(util::COVER_LOCATION));
+        if cover_path.exists() {
+            match std::fs::read(&cover_path) {
                 Ok(cover_data) => {
                     let cover_data = generate_cover_image(&cover_data, &cover_text);
                     builder
@@ -631,6 +637,7 @@ mod tests {
             position: CoverTextPosition::Center,
             size: CoverTextSize::Large,
             context: Some("Tech".to_string()),
+            ..Default::default()
         };
         assert_eq!(generate_cover_image(&invalid, &enabled_cfg), invalid);
 
@@ -656,6 +663,7 @@ mod tests {
                     1 => Some("   ".to_string()),
                     _ => None,
                 },
+                ..Default::default()
             };
             let rendered = generate_cover_image(&original_bytes, &cfg);
             assert_ne!(rendered, original_bytes);

@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { api } from "../lib/api";
+    import { currentUser } from "../lib/store";
 
     type CoverTextColor = "white" | "black";
     type CoverTextPosition = "top-left" | "top-right" | "center" | "bottom-left" | "bottom-right";
@@ -111,8 +112,9 @@
             </div>
         </div>
 
+        {#if $currentUser?.is_admin}
         <div class="form-group">
-            <label for="user-agent">User Agent</label>
+            <label for="user-agent">User Agent (all users)</label>
             <div class="input-group">
                 <input
                     type="text"
@@ -122,6 +124,7 @@
                 />
             </div>
         </div>
+        {/if}
 
         <div class="form-group">
             <label for="cover-text-enabled">Cover Text in Cover Image</label>

@@ -11,28 +11,53 @@
     import GeneralConfigSection from "./components/GeneralConfigSection.svelte";
     import ReadItLaterSection from "./components/ReadItLaterSection.svelte";
     import DomainOverrideSection from "./components/DomainOverrideSection.svelte";
+    import ApiTokensSection from "./components/ApiTokensSection.svelte";
     import Tabs from "./components/Tabs.svelte";
     import { onMount } from "svelte";
     import { api } from "./lib/api";
-    import { isAuthenticated, authHeader, isLoginVisible } from "./lib/store";
+    import {
+        isAuthenticated,
+        authHeader,
+        isLoginVisible,
+        authMode,
+        currentUser,
+    } from "./lib/store";
 
     let activeTab = "Dashboard";
-    const tabs = ["Dashboard", "Configuration", "Read It Later", "Domain Override"];
+    $: tabs = [
+        "Dashboard",
+        "Configuration",
+        "Read It Later",
+        ...($authMode === "oidc" ? ["API Tokens"] : []),
+        ...($currentUser?.is_admin ? ["Domain Override"] : []),
+    ];
+    $: if (!tabs.includes(activeTab)) activeTab = "Dashboard";
+
+    function requireLogin() {
+        isAuthenticated.set(false);
+        authHeader.set(null);
+        currentUser.set(null);
+        isLoginVisible.set(true);
+    }
 
     onMount(async () => {
-        window.addEventListener("unauthorized", () => {
-            isAuthenticated.set(false);
-            authHeader.set(null);
-            isLoginVisible.set(true);
-        });
+        window.addEventListener("unauthorized", requireLogin);
 
         try {
-            await api("/auth/check");
+            const res = await fetch("/auth/mode");
+            const { mode } = await res.json();
+            authMode.set(mode);
+            // Sign-in sessions use cookies; stale Basic credentials would take precedence.
+            if (mode === "oidc") authHeader.set(null);
+        } catch (e) {
+            console.warn("Failed to read authentication mode", e);
+        }
+
+        try {
+            currentUser.set(await api("/auth/me"));
             isAuthenticated.set(true);
         } catch (e) {
-            isAuthenticated.set(false);
-            authHeader.set(null);
-            isLoginVisible.set(true);
+            requireLogin();
         }
     });
 </script>
@@ -74,6 +99,12 @@
             <main class="dashboard-grid">
                 <div class="column left-col">
                     <ReadItLaterSection />
+                </div>
+            </main>
+        {:else if activeTab === "API Tokens"}
+            <main class="dashboard-grid">
+                <div class="column left-col">
+                    <ApiTokensSection />
                 </div>
             </main>
         {:else if activeTab === "Domain Override"}

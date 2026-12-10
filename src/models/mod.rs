@@ -92,6 +92,7 @@ pub struct AppState {
     pub scheduler: Arc<TokioMutex<JobScheduler>>,
     #[allow(dead_code)]
     pub http_client: reqwest::Client,
+    pub auth: Arc<crate::auth::AuthConfig>,
 }
 
 #[derive(Deserialize)]

@@ -4,13 +4,18 @@ use axum::{
     http::StatusCode,
 };
 use rusqlite::Connection;
+use crate::auth::CurrentUser;
 use crate::models::{AddDomainOverrideRequest, AppState, DomainOverride};
 use crate::db;
 use crate::util::content_extractors;
 
+// Domain overrides are instance-wide, so they are managed by administrators.
+
 pub async fn list_domain_overrides(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
 ) -> Result<Json<Vec<DomainOverride>>, (StatusCode, String)> {
+    user.require_admin()?;
     let db = state.db.lock().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -26,8 +31,10 @@ pub async fn list_domain_overrides(
 
 pub async fn add_domain_override(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Json(payload): Json<AddDomainOverrideRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    user.require_admin()?;
     let db = state.db.lock().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -43,8 +50,10 @@ pub async fn add_domain_override(
 
 pub async fn delete_domain_override(
     State(state): State<Arc<AppState>>,
+    user: CurrentUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    user.require_admin()?;
     let db = state.db.lock().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

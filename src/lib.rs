@@ -1,6 +1,7 @@
 // Library crate entry point for integration tests
 // This file re-exports the necessary modules for testing
 
+pub mod auth;
 pub mod db;
 pub mod email;
 pub mod epub_gen;

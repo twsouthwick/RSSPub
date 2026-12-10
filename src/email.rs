@@ -156,36 +156,25 @@ pub async fn send_epub(config: &EmailConfig, epub_path: &Path) -> Result<()> {
 
 pub async fn check_and_send_email(
     db: Arc<Mutex<Connection>>,
+    user_id: i64,
     filename: &String,
     override_to_email: Option<&str>,
 ) -> Result<()> {
-    let send_email = {
+    let config_opt = {
         let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        match db::get_email_config(&conn)? {
-            Some(config) => config.enable_auto_send,
-            None => false,
-        }
+        db::get_email_config(&conn, user_id)?
     };
 
-    if send_email {
+    if let Some(mut config) = config_opt.filter(|c| c.enable_auto_send) {
         info!("Auto-send enabled. Sending email...");
-
-        let config_opt = {
-            let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-            db::get_email_config(&conn)?
-        };
-
-        if let Some(config) = config_opt {
-            let mut config = config;
-            if let Some(override_to_email) = override_to_email {
-                config.to_email = override_to_email.to_string();
-            }
-            let epub_path = std::path::Path::new(crate::util::EPUB_OUTPUT_DIR).join(&filename);
-            if let Err(e) = send_epub(&config, &epub_path).await {
-                error!("Failed to auto-send email: {}", e);
-            } else {
-                info!("Auto-send email sent successfully.");
-            }
+        if let Some(override_to_email) = override_to_email {
+            config.to_email = override_to_email.to_string();
+        }
+        let epub_path = crate::util::user_epub_dir(user_id).join(filename);
+        if let Err(e) = send_epub(&config, &epub_path).await {
+            error!("Failed to auto-send email: {}", e);
+        } else {
+            info!("Auto-send email sent successfully.");
         }
     }
     Ok(())
@@ -315,16 +304,16 @@ mod tests {
         let db_arc = Arc::new(Mutex::new(conn));
 
         // No config in DB
-        assert!(check_and_send_email(db_arc.clone(), &"digest.epub".to_string(), None)
+        assert!(check_and_send_email(db_arc.clone(), db::LOCAL_USER_ID, &"digest.epub".to_string(), None)
             .await
             .is_ok());
 
         // Auto-send disabled
         {
             let guard = db_arc.lock().unwrap();
-            db::save_email_config(&guard, &test_email_config()).unwrap();
+            db::save_email_config(&guard, db::LOCAL_USER_ID, &test_email_config()).unwrap();
         }
-        assert!(check_and_send_email(db_arc, &"digest.epub".to_string(), Some("override@example.com"))
+        assert!(check_and_send_email(db_arc, db::LOCAL_USER_ID, &"digest.epub".to_string(), Some("override@example.com"))
             .await
             .is_ok());
     }
