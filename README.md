@@ -159,11 +159,13 @@ embedded runtime. Pass these variables to the application or its container,
 and keep provider keys out of source control.
 
 When enabled, RSSPub sends each included article's title, source, and full
-extracted text to the selected model. Long articles may be sent on their own
-to keep requests smaller. No tools or browsing are enabled. Model output may
-be inaccurate. If summarization fails, for example because an article exceeds
-the model's context limit, EPUB generation reports the error rather than
-omitting the requested page.
+extracted text to the selected model, with up to four article requests running
+at once. It then sends the article titles and summaries in one request to group
+them into topics; the grouping step does not rewrite the individual summaries.
+No tools or browsing are enabled. Model output may be inaccurate. If
+summarization fails, for example because an article exceeds the model's
+context limit, EPUB generation reports the error rather than omitting the
+requested page.
 
 
 ### Read It Later
